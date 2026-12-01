@@ -5,6 +5,7 @@
 #pragma once
 
 #include "alpaka/PolicyList.hpp"
+#include "alpaka/onHost/trait.hpp"
 #include "alpaka/tag.hpp"
 #include "alpaka/utility.hpp"
 
@@ -84,6 +85,20 @@ namespace alpaka::onHost
 
     template<typename... T_Policies>
     MemoryPolicyList(T_Policies...) -> MemoryPolicyList<T_Policies...>;
+
+    namespace internal
+    {
+        /** Reject an unsupported memory property at compile time with one shared diagnostic. */
+        template<alpaka::concepts::MemoryProperty T_Property, typename T_Target>
+        constexpr void validateMemoryPropertySupport()
+        {
+            static_assert(
+                isMemoryPropertySupportedBy_v<T_Property, T_Target>,
+                "The requested alpaka::memoryProperty is not supported by this device. Select a supported one with "
+                "onHost::hasProperty(device, property, ..., memoryProperty::defaultProperty), or query "
+                "onHost::supportedMemoryProperties(device) for the properties this device implements.");
+        }
+    } // namespace internal
 } // namespace alpaka::onHost
 
 namespace alpaka::concepts

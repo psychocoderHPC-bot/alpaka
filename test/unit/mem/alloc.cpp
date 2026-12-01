@@ -8,9 +8,24 @@
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <exception>
+#include <string_view>
+
 using namespace alpaka;
 
 using TestBackends = std::decay_t<decltype(onHost::allBackends(onHost::enabledDeviceSpecs, exec::enabledExecutors))>;
+
+namespace
+{
+    /** True if the exception was raised because this host does not permit memory pinning. */
+    bool isMemoryPinningFailure(std::exception const& e)
+    {
+        std::string_view const message{e.what()};
+        return message.find("membind") != std::string_view::npos
+               || message.find("memory pinning") != std::string_view::npos
+               || message.find("NUMA memory node") != std::string_view::npos;
+    }
+} // namespace
 
 /** Test-only tag verifying that applications can register additional memory allocation policies. */
 struct TestMemoryPolicy
@@ -257,69 +272,82 @@ TEMPLATE_LIST_TEST_CASE("alloc with memory property", "", TestDeviceSpecs)
         onHost::hasProperty(queue, memoryProperty::bestBandwidth, memoryProperty::defaultProperty)
         == onHost::hasProperty(device, memoryProperty::bestBandwidth, memoryProperty::defaultProperty));
 
-    // allocHost() takes no device argument, it always allocates on the host CPU device. hostHasProperty() queries
-    // that device without constructing one, which properties it implements depends on the hwloc build option.
-    [[maybe_unused]] auto hostBuffer = onHost::allocHost<int>(
-        dataSize,
-        onHost::hostHasProperty(memoryProperty::bestBandwidth, memoryProperty::defaultProperty));
-    CHECK(hostBuffer.getExtents() == alpaka::Vec{dataSize});
+    // Requesting a placement preference binds memory. A restricted host (container, cpuset) can refuse the
+    // bind, which is a host property and not a test failure. The compile time selection is checked above.
+    try
+    {
+        // allocHost() takes no device argument, it always allocates on the host CPU device. hostHasProperty()
+        // queries that device without constructing one, which properties it implements depends on the hwloc
+        // build option.
+        [[maybe_unused]] auto hostBuffer = onHost::allocHost<int>(
+            dataSize,
+            onHost::hostHasProperty(memoryProperty::bestBandwidth, memoryProperty::defaultProperty));
+        CHECK(hostBuffer.getExtents() == alpaka::Vec{dataSize});
 
-    // It agrees with hasProperty() on an explicitly constructed host device.
-    auto hostDevice = onHost::makeHostDevice();
-    static_assert(
-        onHost::hostHasProperty(memoryProperty::bestBandwidth, memoryProperty::defaultProperty)
-        == onHost::hasProperty(hostDevice, memoryProperty::bestBandwidth, memoryProperty::defaultProperty));
-    static_assert(
-        onHost::hostHasProperty(memoryProperty::locality, memoryProperty::defaultProperty)
-        == onHost::hasProperty(hostDevice, memoryProperty::locality, memoryProperty::defaultProperty));
+        // It agrees with hasProperty() on an explicitly constructed host device.
+        auto hostDevice = onHost::makeHostDevice();
+        static_assert(
+            onHost::hostHasProperty(memoryProperty::bestBandwidth, memoryProperty::defaultProperty)
+            == onHost::hasProperty(hostDevice, memoryProperty::bestBandwidth, memoryProperty::defaultProperty));
+        static_assert(
+            onHost::hostHasProperty(memoryProperty::locality, memoryProperty::defaultProperty)
+            == onHost::hasProperty(hostDevice, memoryProperty::locality, memoryProperty::defaultProperty));
 
-    [[maybe_unused]] auto hostLikeBuffer = onHost::allocHostLike(
-        hostBuffer,
-        onHost::hostHasProperty(memoryProperty::locality, memoryProperty::defaultProperty));
-    CHECK(hostLikeBuffer.getExtents() == hostBuffer.getExtents());
+        [[maybe_unused]] auto hostLikeBuffer = onHost::allocHostLike(
+            hostBuffer,
+            onHost::hostHasProperty(memoryProperty::locality, memoryProperty::defaultProperty));
+        CHECK(hostLikeBuffer.getExtents() == hostBuffer.getExtents());
 
-    // Device allocations use hasProperty() so that the same source compiles for every backend, a property which the
-    // device does not implement is rejected at compile time when it is passed directly.
-    [[maybe_unused]] auto deviceView = onHost::alloc<int>(
-        device,
-        dataSize,
-        onHost::hasProperty(device, memoryProperty::bestLatency, memoryProperty::defaultProperty));
-    CHECK(deviceView.getExtents() == alpaka::Vec{dataSize});
+        // Device allocations use hasProperty() so that the same source compiles for every backend, a property
+        // which the device does not implement is rejected at compile time when it is passed directly.
+        [[maybe_unused]] auto deviceView = onHost::alloc<int>(
+            device,
+            dataSize,
+            onHost::hasProperty(device, memoryProperty::bestLatency, memoryProperty::defaultProperty));
+        CHECK(deviceView.getExtents() == alpaka::Vec{dataSize});
 
-    [[maybe_unused]] auto mappedView = onHost::allocMapped<int>(
-        device,
-        dataSize,
-        onHost::hasProperty(device, memoryProperty::locality, memoryProperty::defaultProperty));
-    CHECK(mappedView.getExtents() == alpaka::Vec{dataSize});
+        [[maybe_unused]] auto mappedView = onHost::allocMapped<int>(
+            device,
+            dataSize,
+            onHost::hasProperty(device, memoryProperty::locality, memoryProperty::defaultProperty));
+        CHECK(mappedView.getExtents() == alpaka::Vec{dataSize});
 
-    [[maybe_unused]] auto unifiedView = onHost::allocUnified<int>(device, dataSize, memoryProperty::defaultProperty);
-    CHECK(unifiedView.getExtents() == alpaka::Vec{dataSize});
+        [[maybe_unused]] auto unifiedView
+            = onHost::allocUnified<int>(device, dataSize, memoryProperty::defaultProperty);
+        CHECK(unifiedView.getExtents() == alpaka::Vec{dataSize});
 
-    [[maybe_unused]] auto likeView = onHost::allocLike(
-        device,
-        deviceView,
-        onHost::hasProperty(device, memoryProperty::bestBandwidth, memoryProperty::defaultProperty));
-    CHECK(likeView.getExtents() == deviceView.getExtents());
+        [[maybe_unused]] auto likeView = onHost::allocLike(
+            device,
+            deviceView,
+            onHost::hasProperty(device, memoryProperty::bestBandwidth, memoryProperty::defaultProperty));
+        CHECK(likeView.getExtents() == deviceView.getExtents());
 
-    // An explicit onHost::MemoryPolicyList.
-    [[maybe_unused]] auto explicitPolicyView = onHost::alloc<int>(
-        device,
-        dataSize,
-        onHost::MemoryPolicyList{
-            onHost::hasProperty(device, memoryProperty::bestBandwidth, memoryProperty::defaultProperty)});
-    CHECK(explicitPolicyView.getExtents() == alpaka::Vec{dataSize});
+        // An explicit onHost::MemoryPolicyList.
+        [[maybe_unused]] auto explicitPolicyView = onHost::alloc<int>(
+            device,
+            dataSize,
+            onHost::MemoryPolicyList{
+                onHost::hasProperty(device, memoryProperty::bestBandwidth, memoryProperty::defaultProperty)});
+        CHECK(explicitPolicyView.getExtents() == alpaka::Vec{dataSize});
 
-    [[maybe_unused]] auto deferredView = onHost::allocDeferred<int>(
-        queue,
-        dataSize,
-        onHost::hasProperty(queue, memoryProperty::bestBandwidth, memoryProperty::defaultProperty));
-    CHECK(deferredView.getExtents() == alpaka::Vec{dataSize});
+        [[maybe_unused]] auto deferredView = onHost::allocDeferred<int>(
+            queue,
+            dataSize,
+            onHost::hasProperty(queue, memoryProperty::bestBandwidth, memoryProperty::defaultProperty));
+        CHECK(deferredView.getExtents() == alpaka::Vec{dataSize});
 
-    [[maybe_unused]] auto likeDeferredView = onHost::allocLikeDeferred(
-        queue,
-        deviceView,
-        onHost::hasProperty(queue, memoryProperty::locality, memoryProperty::defaultProperty));
-    CHECK(likeDeferredView.getExtents() == deviceView.getExtents());
+        [[maybe_unused]] auto likeDeferredView = onHost::allocLikeDeferred(
+            queue,
+            deviceView,
+            onHost::hasProperty(queue, memoryProperty::locality, memoryProperty::defaultProperty));
+        CHECK(likeDeferredView.getExtents() == deviceView.getExtents());
+    }
+    catch(std::exception const& e)
+    {
+        if(!isMemoryPinningFailure(e))
+            throw;
+        WARN("Memory pinning is not available on this host, skipping the placement checks: " << e.what());
+    }
 }
 
 /** Evaluates on the host side that all rows start with an address which is a multiple of the alignment of the MdSpan
