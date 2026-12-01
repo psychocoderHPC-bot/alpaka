@@ -258,12 +258,12 @@ namespace alpaka::onHost
 
                 auto deviceDependency = onHost::Device{device.getSharedPtr()};
 
-                /* hwloc binds and migrates whole pages. A buffer sharing a page with another live allocation
-                 * would move that allocation's data when it is bound, therefore bound allocations get their own
-                 * whole pages. The logical buffer layout still uses the SIMD alignment from above.
+                /* Only an explicit placement preference migrates already resident pages. A buffer sharing a
+                 * page with another live allocation would move that allocation's data when it is migrated,
+                 * therefore only those allocations get their own whole pages. memoryProperty::Default keeps the
+                 * previous bind-only behaviour. The logical buffer layout still uses the SIMD alignment above.
                  */
-                bool const requiresPinnedPages = !std::same_as<T_Property, memoryProperty::Default>
-                                                 || getDeviceKind(device) == deviceKind::numaCpu;
+                bool const requiresPinnedPages = !std::same_as<T_Property, memoryProperty::Default>;
                 size_t allocationAlignment = alignment;
                 size_t allocationSize = memSizeInByte;
                 if(requiresPinnedPages)

@@ -402,9 +402,14 @@ namespace alpaka::onHost::internal::hwloc
     }
 
 #if ALPAKA_HAS_HWLOC
-    /** Set the NUMA memory target for the memory range described by ptr and bytes. */
+    /** Set the NUMA memory target for the memory range described by ptr and bytes.
+     *
+     * @param migrate Move pages which are already resident to the target nodes. This is needed for an explicit
+     *                placement preference so pages reused from the heap do not keep their old placement. The
+     *                default NUMA placement keeps the previous bind-only behaviour.
+     */
     template<typename T>
-    inline void pinPointerToNumaNode(T* const ptr, size_t bytes, hwloc_nodeset_t const nodeset)
+    inline void pinPointerToNumaNode(T* const ptr, size_t bytes, hwloc_nodeset_t const nodeset, bool migrate)
     {
         if(ptr == nullptr || bytes == 0u)
             return;
@@ -424,13 +429,12 @@ namespace alpaka::onHost::internal::hwloc
                 return ss.str();
             });
 
-        int const rc = hwloc_set_area_membind(
-            getTopology(),
-            alpaka::toVoidPtr(ptr),
-            bytes,
-            nodeset,
-            HWLOC_MEMBIND_BIND,
-            HWLOC_MEMBIND_BYNODESET | HWLOC_MEMBIND_STRICT | HWLOC_MEMBIND_MIGRATE);
+        int flags = HWLOC_MEMBIND_BYNODESET | HWLOC_MEMBIND_STRICT;
+        if(migrate)
+            flags |= HWLOC_MEMBIND_MIGRATE;
+
+        int const rc
+            = hwloc_set_area_membind(getTopology(), alpaka::toVoidPtr(ptr), bytes, nodeset, HWLOC_MEMBIND_BIND, flags);
 
         if(rc != 0)
         {
@@ -490,7 +494,8 @@ namespace alpaka::onHost::internal::hwloc
             return;
 
         for(hwloc_obj_t node : getMemoryNodes(getCpuDomainObj(cpuDomainIdx)))
-            hwloc_bitmap_or(nodes, nodes, node->nodeset);
+            if(node->nodeset != nullptr)
+                hwloc_bitmap_or(nodes, nodes, node->nodeset);
     }
 
     /** Add the node alpaka binds to when no placement preference applies, i.e. memoryProperty::Default.
@@ -507,7 +512,7 @@ namespace alpaka::onHost::internal::hwloc
             return;
 
         std::vector<hwloc_obj_t> const domainNodes = getMemoryNodes(getCpuDomainObj(cpuDomainIdx));
-        if(!domainNodes.empty())
+        if(!domainNodes.empty() && domainNodes.front()->nodeset != nullptr)
             hwloc_bitmap_or(nodes, nodes, domainNodes.front()->nodeset);
     }
 
@@ -536,8 +541,9 @@ namespace alpaka::onHost::internal::hwloc
      *            memoryProperty::Default binds to the first memory node of the CPU domain, which is the behaviour
      *            before the memory property support was added. For 'allDomains' the placement is left to the OS.
      *            A placement preference binds to the nodes which hwloc reports as best for that property inside
-     *            the domain. If hwloc has no data for a preference, all memory nodes of the domain are used as the
-     *            runtime fallback.
+     *            the domain and migrates already resident pages, so pages reused from the heap do not keep their
+     *            old placement. If hwloc has no data for a preference, all memory nodes of the domain are used as
+     *            the runtime fallback.
      *
      * @param ptr pointer address to pin, nullptr is valid input.
      * @param bytes the number of bytes to pin starting from the ptr address.
@@ -554,7 +560,7 @@ namespace alpaka::onHost::internal::hwloc
         if(ptr == nullptr || bytes == 0u)
             return;
 
-        Bitmap const pinningNodes;
+        Bitmap pinningNodes;
 
         if constexpr(!std::same_as<T_Property, memoryProperty::Default>)
         {
@@ -562,25 +568,16 @@ namespace alpaka::onHost::internal::hwloc
             hwloc_memattr_id_t const attr = toHwloc(property);
 
             // Domains to evaluate: either the single requested domain, or every domain on the
-            // machine when allDomains is requested. Each domain's memattr data is only valid
-            // when queried with that domain's own cpuset as initiator.
+            // machine when allDomains is requested.
             std::vector<hwloc_obj_t> const domainsToScan
                 = (cpuDomainIdx == allDomains) ? getCpuDomains()
                                                : std::vector<hwloc_obj_t>{getCpuDomainObj(cpuDomainIdx)};
 
-            Bitmap const bestNodes;
+            Bitmap bestNodes;
 
             for(hwloc_obj_t domain : domainsToScan)
             {
                 std::vector<hwloc_obj_t> const domainNodes = getMemoryNodes(domain);
-
-                // BestBandwidth and BestLatency are initiator-relative, so the query is done with the domain's
-                // own cpuset. HWLOC_MEMATTR_ID_LOCALITY is not initiator-relative (see hwloc memattrs.h); its
-                // value is the number of PUs in the node's locality. It is still evaluated per domain so the
-                // result cannot leave the device's domain.
-                hwloc_location location{};
-                location.type = HWLOC_LOCATION_TYPE_CPUSET;
-                location.location.cpuset = domain->cpuset;
 
                 hwloc_bitmap_zero(bestNodes);
 
@@ -590,9 +587,25 @@ namespace alpaka::onHost::internal::hwloc
 
                 for(hwloc_obj_t node : domainNodes)
                 {
-                    hwloc_uint64_t value = 0;
+                    // BestBandwidth and BestLatency are initiator-relative. hwloc only matches a cpuset
+                    // initiator which is included in the initiator it registered for the target node, and
+                    // Linux registers the node's own cpuset. Use the node cpuset instead of the whole CPU
+                    // domain: a domain may span several NUMA nodes and no registered initiator then contains
+                    // the domain cpuset, which would make every lookup fail.
+                    // HWLOC_MEMATTR_ID_LOCALITY is initiator-less, so no location is passed there.
+                    hwloc_location location{};
+                    hwloc_location* initiator = nullptr;
+                    if constexpr(!std::same_as<T_Property, memoryProperty::Locality>)
+                    {
+                        if(node->cpuset == nullptr || hwloc_bitmap_iszero(node->cpuset))
+                            continue;
+                        location.type = HWLOC_LOCATION_TYPE_CPUSET;
+                        location.location.cpuset = node->cpuset;
+                        initiator = &location;
+                    }
 
-                    int err = hwloc_memattr_get_value(topology, attr, node, &location, 0, &value);
+                    hwloc_uint64_t value = 0;
+                    int err = hwloc_memattr_get_value(topology, attr, node, initiator, 0, &value);
 
                     // hwloc reports a missing value with a non-zero return code. A zero value is skipped as
                     // well because it is not a usable bandwidth or latency measurement.
@@ -605,7 +618,7 @@ namespace alpaka::onHost::internal::hwloc
                         hwloc_bitmap_zero(bestNodes);
                     }
 
-                    if(best == value)
+                    if(best == value && node->nodeset != nullptr)
                     {
                         hwloc_bitmap_or(bestNodes, bestNodes, node->nodeset);
                     }
@@ -649,7 +662,7 @@ namespace alpaka::onHost::internal::hwloc
             throw std::runtime_error("CPU domain has no associated NUMA memory node");
         }
 
-        pinPointerToNumaNode(ptr, bytes, pinningNodes);
+        pinPointerToNumaNode(ptr, bytes, pinningNodes, !std::same_as<T_Property, memoryProperty::Default>);
 #else
         // Without hwloc a CPU device declares no placement preference, so T_Property can only be
         // memoryProperty::Default here, see trait::IsMemoryPropertySupportedBy in api/host/Device.hpp.

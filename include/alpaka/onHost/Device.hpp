@@ -255,11 +255,7 @@ namespace alpaka::onHost
         alpaka::concepts::VectorOrScalar auto const& extents,
         MemoryPolicyList<T_Policies...> const& policies)
     {
-        static_assert(
-            isMemoryPropertySupportedBy_v<ALPAKA_TYPEOF(policies.getMemoryProperty()), ALPAKA_TYPEOF(device)>,
-            "The requested alpaka::memoryProperty is not supported by this device. Select a supported one with "
-            "onHost::hasProperty(device, property, ..., memoryProperty::defaultProperty), or query "
-            "onHost::supportedMemoryProperties(device) for the properties this device implements.");
+        internal::validateMemoryPropertySupport<ALPAKA_TYPEOF(policies.getMemoryProperty()), ALPAKA_TYPEOF(device)>();
 
         Vec const extentsVec = extents;
         return internal::Alloc::Op<
@@ -315,11 +311,7 @@ namespace alpaka::onHost
         alpaka::concepts::VectorOrScalar auto const& extents,
         MemoryPolicyList<T_Policies...> const& policies)
     {
-        static_assert(
-            isMemoryPropertySupportedBy_v<ALPAKA_TYPEOF(policies.getMemoryProperty()), ALPAKA_TYPEOF(device)>,
-            "The requested alpaka::memoryProperty is not supported by this device. Select a supported one with "
-            "onHost::hasProperty(device, property, ..., memoryProperty::defaultProperty), or query "
-            "onHost::supportedMemoryProperties(device) for the properties this device implements.");
+        internal::validateMemoryPropertySupport<ALPAKA_TYPEOF(policies.getMemoryProperty()), ALPAKA_TYPEOF(device)>();
 
         Vec const extentsVec = extents;
         return internal::AllocUnified::Op<
@@ -429,11 +421,7 @@ namespace alpaka::onHost
         alpaka::concepts::VectorOrScalar auto const& extents,
         MemoryPolicyList<T_Policies...> const& policies)
     {
-        static_assert(
-            isMemoryPropertySupportedBy_v<ALPAKA_TYPEOF(policies.getMemoryProperty()), ALPAKA_TYPEOF(device)>,
-            "The requested alpaka::memoryProperty is not supported by this device. Select a supported one with "
-            "onHost::hasProperty(device, property, ..., memoryProperty::defaultProperty), or query "
-            "onHost::supportedMemoryProperties(device) for the properties this device implements.");
+        internal::validateMemoryPropertySupport<ALPAKA_TYPEOF(policies.getMemoryProperty()), ALPAKA_TYPEOF(device)>();
 
         Vec const extentsVec = extents;
         return internal::AllocMapped::Op<
