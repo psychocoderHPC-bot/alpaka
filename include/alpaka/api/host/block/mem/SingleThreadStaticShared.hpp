@@ -35,11 +35,12 @@ namespace alpaka::onAcc
             template<typename T, size_t T_unique>
             T* allocDynamic(uint32_t numBytes)
             {
-                auto* data = Base::template getVarPtr<T>(T_unique);
+                auto* data = Base::template getVarPtr<T>(T_unique, numBytes);
 
                 if(!data)
                 {
-                    data = Base::template allocDynamic<T>(T_unique, numBytes);
+                    Base::template allocDynamic<T>(T_unique, numBytes);
+                    data = Base::template getLatestVarPtr<T>(numBytes);
                 }
                 ALPAKA_ASSERT(data != nullptr);
                 return data;
