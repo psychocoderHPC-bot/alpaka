@@ -45,7 +45,12 @@ namespace alpaka::onHost
         uint32_t sharedMemPerBlockBytes;
         /** The name of the device. */
         std::string name;
-        /** The number of multiprocessors.*/
+        /** The number of multiprocessors.
+         *
+         * SM/CU-like count of the independent scheduling units of the device: streaming multiprocessors on NVIDIA
+         * GPUs, compute units on AMD GPUs and CPU cores on host devices. For Intel GPUs this is the number of Xe-cores
+         * (gpu_slices * gpu_subslices_per_slice), not the number of execution units (EUs).
+         */
         uint32_t multiProcessorCount;
         /** The warp size.
          *
