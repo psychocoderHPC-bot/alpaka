@@ -16,6 +16,10 @@
 #include "alpaka/onHost/ThreadSpec.hpp"
 #include "alpaka/tag.hpp"
 
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
 namespace alpaka::onAcc::internal
 {
     // forward declaration to avoid cyclic includes
@@ -589,6 +593,17 @@ namespace alpaka::onHost
             return frameSpec;
         }
 
+        /** Check whether the historical SIMD frame computation was requested at runtime.
+         *
+         * The historical computation is selected only when ALPAKA_FRAME_HEURISTIC is exactly "old". Any other
+         * value, including an unset variable, selects the new default formula.
+         */
+        inline bool useLegacyFrameHeuristic()
+        {
+            char const* const value = std::getenv("ALPAKA_FRAME_HEURISTIC");
+            return value != nullptr && std::strcmp(value, "old") == 0;
+        }
+
         /** Provides a SIMD optimized frame specification
          *
          * The frame specification is optimized for a flat non-hierarchical execution via onAcc::worker::threadsInGrid.
@@ -621,6 +636,63 @@ namespace alpaka::onHost
              */
             ExtentVecType numFrames
                 = divExZero(extentMd, frameExtents * frameExtents.fill(1).rAssign(elementsPerFrameItem));
+
+            /* The new default heuristic replaces only the fast dimension. Slow-dimension frame extents are
+             * inherited from getFrameSpec() above. ALPAKA_FRAME_HEURISTIC=old keeps the historical computation.
+             */
+            if(!useLegacyFrameHeuristic())
+            {
+                auto props = GetDeviceProperties::Op<ALPAKA_TYPEOF(internalDevice)>{}(internalDevice);
+
+                constexpr auto apiTag = ALPAKA_TYPEOF(deviceApi){};
+                constexpr auto kindTag = ALPAKA_TYPEOF(deviceKind){};
+                uint64_t const simdWidth = static_cast<uint64_t>(getArchSimdWidth<T_DataType>(apiTag, kindTag));
+                uint64_t const numPipelines = static_cast<uint64_t>(getNumPipelines(apiTag, kindTag));
+                uint64_t const elementsPerThread = simdWidth * numPipelines;
+
+                uint64_t const warpSize = std::max<uint64_t>(1u, props.warpSize);
+
+                /* multiProcessorCount is the SM/CU-like scheduling-unit count. For Intel GPUs the SYCL platform
+                 * reports Xe-cores, not execution units, so no further scaling is required here.
+                 */
+                uint64_t const numMultiProcessors = std::max<uint64_t>(1u, props.multiProcessorCount);
+
+                uint64_t const maxThreadsPerBlock = std::max<uint64_t>(1u, props.maxThreadsPerBlock);
+                uint64_t const frameElementCap = std::min<uint64_t>(512u, maxThreadsPerBlock);
+
+                uint64_t const numFastDimElements = static_cast<uint64_t>(extentMd.back());
+
+                // Largest frame extent that keeps M frames of SIMD work within the fast extent.
+                uint64_t const maxFrameElements
+                    = std::max<uint64_t>(1u, numFastDimElements / (elementsPerThread * numMultiProcessors));
+
+                uint64_t threads;
+                if(maxFrameElements >= warpSize)
+                {
+                    // Largest multiple of the warp size that still fits the extent and thread-block cap.
+                    threads = std::min(maxFrameElements, frameElementCap);
+                    threads = (threads / warpSize) * warpSize;
+                    threads = std::max(threads, warpSize);
+                }
+                else
+                {
+                    // The fast extent is too small for a full warp, so stay sub-warp.
+                    threads = std::max<uint64_t>(1u, maxFrameElements);
+                }
+                threads = std::min(threads, frameElementCap);
+
+                // Grow the number of frames from M toward 8*M while preserving the hard SIMD invariant.
+                uint64_t const maxFrames = std::max<uint64_t>(1u, numFastDimElements / (elementsPerThread * threads));
+                uint64_t frames = std::min<uint64_t>(maxFrames, 8u * numMultiProcessors);
+                if(frames < numMultiProcessors)
+                    frames = std::min<uint64_t>(numMultiProcessors, maxFrames);
+                while(frames > 1u && elementsPerThread * threads * frames > numFastDimElements)
+                    --frames;
+
+                frameExtents.back() = static_cast<IndexType>(threads);
+                numFrames.back() = static_cast<IndexType>(frames);
+            }
+
             // The frame specification is not required to be a multiple of the extent, it can be smaller.
             FrameSpec frameSpec = FrameSpec{numFrames, frameExtents, executor};
             return frameSpec;
