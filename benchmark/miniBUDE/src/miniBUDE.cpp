@@ -22,6 +22,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -36,6 +38,12 @@
 
 namespace fs = std::filesystem;
 namespace onHost = alpaka::onHost;
+
+// Build switch: 1 keeps the historical onHost::transform/SimdConcurrent path,
+// 0 (default) uses the native-style direct kernel below.
+#ifndef ALPAKA_MINIBUDE_USE_TRANSFORM
+#    define ALPAKA_MINIBUDE_USE_TRANSFORM 0
+#endif
 
 namespace
 {
@@ -58,6 +66,370 @@ namespace
     static_assert(sizeof(Atom) == 16);
     static_assert(sizeof(FFParams) == 16);
 
+    // Direct port of the native miniBUDE SYCL kernel from
+    // UoB-HPC/miniBUDE src/sycl/fasten.hpp (bude_kernel_ndrange<PPWI=1>).
+    // One work-item scores one pose; the 34-entry force-field table is staged
+    // in block shared memory before the scoring loop. onHost::transform,
+    // SimdAlgo and SimdConcurrent are deliberately not used.
+    struct DirectScorePoseKernel
+    {
+        // miniBUDE decks use 34 force-field entries: 34 * 16 B = 544 B.
+        static constexpr std::size_t maxForceFieldEntries = 34;
+
+        template<
+            typename T_Acc,
+            typename T_Ligand,
+            typename T_Protein,
+            typename T_ForceField,
+            typename T_Energies,
+            typename T_Pose0,
+            typename T_Pose1,
+            typename T_Pose2,
+            typename T_Pose3,
+            typename T_Pose4,
+            typename T_Pose5>
+        ALPAKA_FN_ACC void operator()(
+            T_Acc const& acc,
+            T_Ligand ligand,
+            T_Protein protein,
+            T_ForceField forceField,
+            T_Pose0 pose0,
+            T_Pose1 pose1,
+            T_Pose2 pose2,
+            T_Pose3 pose3,
+            T_Pose4 pose4,
+            T_Pose5 pose5,
+            T_Energies energies,
+            std::size_t ligandCount,
+            std::size_t proteinCount,
+            std::size_t numTypes,
+            std::size_t numPoses) const
+        {
+            namespace math = alpaka::math;
+            using namespace alpaka;
+
+            // 544 B of block shared memory, the equivalent of the native
+            // sycl::local_accessor<FFParams, 1>.
+            auto localForceField = onAcc::declareSharedMdArray<FFParams, uniqueId()>(
+                acc,
+                CVec<std::uint32_t, maxForceFieldEntries>{});
+            // Native-style cooperative copy: thread-local strided loop over
+            // the force-field table. makeIdxMap is reserved for the pose map.
+            auto const localThreadIdx
+                = acc.getIdxWithin(alpaka::onAcc::origin::block, alpaka::onAcc::unit::threads);
+            auto const blockThreadCount
+                = acc.getExtentsOf(alpaka::onAcc::origin::block, alpaka::onAcc::unit::threads);
+            std::uint32_t const localId = static_cast<std::uint32_t>(localThreadIdx[0]);
+            std::uint32_t const numLocalThreads = static_cast<std::uint32_t>(blockThreadCount[0]);
+            std::uint32_t const typeCount = static_cast<std::uint32_t>(numTypes);
+            for(std::uint32_t i = localId; i < typeCount; i += numLocalThreads)
+                localForceField[i] = forceField[i];
+            onAcc::syncBlockThreads(acc);
+
+            // One work-item scores one pose. The strided grid mapping covers
+            // [0, numPoses) exactly once for any launched thread count.
+            for(auto poseIdx : onAcc::makeIdxMap(
+                    acc,
+                    onAcc::worker::threadsInGrid,
+                    IdxRange{numPoses},
+                    onAcc::traverse::Flat{},
+                    onAcc::layout::Strided{}))
+            {
+                // Use a scalar index for pointer arithmetic; the iterator only
+                // supplies the mapping.
+                std::size_t const pose = poseIdx[0];
+
+                constexpr float zero = 0.0f;
+                constexpr float one = 1.0f;
+                constexpr float two = 2.0f;
+                constexpr float four = 4.0f;
+                constexpr float quarter = 0.25f;
+                constexpr float half = 0.5f;
+                constexpr float cnstnt = 45.0f;
+                constexpr float hardness = 38.0f;
+                constexpr float npnpdist = 5.5f;
+                constexpr float nppdist = 1.0f;
+                constexpr std::int32_t hbtypeF = 70; // 'F'
+                constexpr std::int32_t hbtypeE = 69; // 'E'
+
+                const float sx = math::sin(pose0[pose]);
+                const float cx = math::cos(pose0[pose]);
+                const float sy = math::sin(pose1[pose]);
+                const float cy = math::cos(pose1[pose]);
+                const float sz = math::sin(pose2[pose]);
+                const float cz = math::cos(pose2[pose]);
+
+                const float r00 = cy * cz;
+                const float r01 = sx * sy * cz - cx * sz;
+                const float r02 = cx * sy * cz + sx * sz;
+                const float r10 = cy * sz;
+                const float r11 = sx * sy * sz + cx * cz;
+                const float r12 = cx * sy * sz - sx * cz;
+                const float r20 = -sy;
+                const float r21 = sx * cy;
+                const float r22 = cx * cy;
+                const float tx = pose3[pose];
+                const float ty = pose4[pose];
+                const float tz = pose5[pose];
+
+                float etot = zero;
+
+                for(std::size_t il = 0; il < ligandCount; ++il)
+                {
+                    Atom const lAtom = ligand[il];
+                    FFParams const lParams = localForceField[lAtom.type];
+                    const bool lhphbLtz = lParams.hphb < zero;
+                    const bool lhphbGtz = lParams.hphb > zero;
+
+                    const float lx = tx + lAtom.x * r00 + lAtom.y * r01 + lAtom.z * r02;
+                    const float ly = ty + lAtom.x * r10 + lAtom.y * r11 + lAtom.z * r12;
+                    const float lz = tz + lAtom.x * r20 + lAtom.y * r21 + lAtom.z * r22;
+
+                    for(std::size_t ip = 0; ip < proteinCount; ++ip)
+                    {
+                        Atom const pAtom = protein[ip];
+                        FFParams const pParams = localForceField[pAtom.type];
+
+                        const float radij = pParams.radius + lParams.radius;
+                        const float rRadij = one / radij;
+
+                        const bool bothF = pParams.hbtype == hbtypeF && lParams.hbtype == hbtypeF;
+                        const float elcdst = bothF ? four : two;
+                        const float elcdst1 = bothF ? quarter : half;
+                        const bool typeE = pParams.hbtype == hbtypeE || lParams.hbtype == hbtypeE;
+
+                        const bool phphbLtz = pParams.hphb < zero;
+                        const bool phphbGtz = pParams.hphb > zero;
+                        const bool phphbNz = pParams.hphb != zero;
+                        const float pHphb = pParams.hphb * ((phphbLtz && lhphbGtz) ? -one : one);
+                        const float lHphb = lParams.hphb * ((phphbGtz && lhphbLtz) ? -one : one);
+                        const float distdslv = phphbLtz ? (lhphbLtz ? npnpdist : nppdist)
+                                                       : (lhphbLtz ? nppdist : -std::numeric_limits<float>::max());
+                        const float rDistdslv = one / distdslv;
+
+                        const float chrgInit = lParams.elsc * pParams.elsc;
+                        const float dslvInit = pHphb + lHphb;
+
+                        const float x = lx - pAtom.x;
+                        const float y = ly - pAtom.y;
+                        const float z = lz - pAtom.z;
+                        const float distij = math::sqrt(x * x + y * y + z * z);
+
+                        const float distbb = distij - radij;
+                        const bool zone1 = distbb < zero;
+
+                        etot += (one - distij * rRadij) * (zone1 ? two * hardness : zero);
+
+                        float chrgE
+                            = chrgInit * ((zone1 ? one : (one - distbb * elcdst1)) * (distbb < elcdst ? one : zero));
+                        const float negChrgE = -math::abs(chrgE);
+                        chrgE = typeE ? negChrgE : chrgE;
+                        etot += chrgE * cnstnt;
+
+                        const float coeff = one - distbb * rDistdslv;
+                        float dslvE = dslvInit * ((distbb < distdslv && phphbNz) ? one : zero);
+                        dslvE *= (zone1 ? one : coeff);
+                        etot += dslvE;
+                    }
+                }
+
+                energies[pose] = etot * half;
+            }
+        }
+    };
+
+    // SIMD scoring functor for the hybrid path. Pose coordinates and the energy
+    // are SIMD packs, the force-field entries are scalars read from the block
+    // shared-memory table. The arithmetic mirrors DirectScorePoseKernel so the
+    // energies are directly comparable.
+    struct HybridScorePose
+    {
+        Atom const* ligand;
+        Atom const* protein;
+        FFParams const* forceField;
+        std::size_t ligandCount, proteinCount;
+
+        template<alpaka::concepts::Simd T_Pack>
+        ALPAKA_FN_ACC T_Pack operator()(
+            T_Pack const& ax,
+            T_Pack const& ay,
+            T_Pack const& az,
+            T_Pack const& tx,
+            T_Pack const& ty,
+            T_Pack const& tz) const
+        {
+            namespace math = alpaka::math;
+            constexpr float zero = 0.0f;
+            constexpr float one = 1.0f;
+            constexpr float two = 2.0f;
+            constexpr float four = 4.0f;
+            constexpr float quarter = 0.25f;
+            constexpr float half = 0.5f;
+            constexpr float cnstnt = 45.0f;
+            constexpr float hardness = 38.0f;
+            constexpr float npnpdist = 5.5f;
+            constexpr float nppdist = 1.0f;
+            constexpr std::int32_t hbtypeF = 70; // 'F'
+            constexpr std::int32_t hbtypeE = 69; // 'E'
+
+            auto const sx = math::sin(ax), cx = math::cos(ax);
+            auto const sy = math::sin(ay), cy = math::cos(ay);
+            auto const sz = math::sin(az), cz = math::cos(az);
+            auto const r00 = cy * cz;
+            auto const r01 = sx * sy * cz - cx * sz;
+            auto const r02 = cx * sy * cz + sx * sz;
+            auto const r10 = cy * sz;
+            auto const r11 = sx * sy * sz + cx * cz;
+            auto const r12 = cx * sy * sz - sx * cz;
+            auto const r20 = -sy;
+            auto const r21 = sx * cy;
+            auto const r22 = cx * cy;
+
+            T_Pack energy = T_Pack::fill(zero);
+
+            for(std::size_t il = 0; il < ligandCount; ++il)
+            {
+                Atom const lAtom = ligand[il];
+                FFParams const lParams = forceField[lAtom.type];
+                const bool lhphbLtz = lParams.hphb < zero;
+                const bool lhphbGtz = lParams.hphb > zero;
+
+                auto const lx = tx + lAtom.x * r00 + lAtom.y * r01 + lAtom.z * r02;
+                auto const ly = ty + lAtom.x * r10 + lAtom.y * r11 + lAtom.z * r12;
+                auto const lz = tz + lAtom.x * r20 + lAtom.y * r21 + lAtom.z * r22;
+
+                for(std::size_t ip = 0; ip < proteinCount; ++ip)
+                {
+                    Atom const pAtom = protein[ip];
+                    FFParams const pParams = forceField[pAtom.type];
+
+                    float const radij = pParams.radius + lParams.radius;
+                    float const rRadij = one / radij;
+
+                    bool const bothF = pParams.hbtype == hbtypeF && lParams.hbtype == hbtypeF;
+                    float const elcdst = bothF ? four : two;
+                    float const elcdst1 = bothF ? quarter : half;
+                    bool const typeE = pParams.hbtype == hbtypeE || lParams.hbtype == hbtypeE;
+
+                    bool const phphbLtz = pParams.hphb < zero;
+                    bool const phphbGtz = pParams.hphb > zero;
+                    bool const phphbNz = pParams.hphb != zero;
+                    float const pHphb = pParams.hphb * ((phphbLtz && lhphbGtz) ? -one : one);
+                    float const lHphb = lParams.hphb * ((phphbGtz && lhphbLtz) ? -one : one);
+                    float const distdslv = phphbLtz ? (lhphbLtz ? npnpdist : nppdist)
+                                                   : (lhphbLtz ? nppdist : -std::numeric_limits<float>::max());
+                    float const rDistdslv = one / distdslv;
+
+                    float const chrgInit = lParams.elsc * pParams.elsc;
+                    float const dslvInit = pHphb + lHphb;
+
+                    auto const dx = lx - pAtom.x;
+                    auto const dy = ly - pAtom.y;
+                    auto const dz = lz - pAtom.z;
+                    auto const distij = math::sqrt(dx * dx + dy * dy + dz * dz);
+
+                    auto const distbb = distij - radij;
+                    auto const zone1 = distbb < zero;
+
+                    auto const hardnessTerm = (one - distij * rRadij) * (two * hardness);
+                    alpaka::where(zone1, energy) += hardnessTerm;
+
+                    auto chrgWeight = one - distbb * elcdst1;
+                    alpaka::where(zone1, chrgWeight) = one;
+                    auto chrg = chrgInit * chrgWeight;
+                    if(typeE)
+                        chrg = -math::abs(chrg);
+                    alpaka::where(distbb < elcdst, energy) += chrg * cnstnt;
+
+                    if(phphbNz)
+                    {
+                        auto coeff = one - distbb * rDistdslv;
+                        auto dslv = dslvInit * coeff;
+                        alpaka::where(zone1, dslv) = dslvInit;
+                        alpaka::where(distbb < distdslv, energy) += dslv;
+                    }
+                }
+            }
+            return energy * half;
+        }
+    };
+
+    // Hybrid kernel: stage the native 544 B force-field table in block shared
+    // memory, then let onAcc::SimdAlgo map the pose domain onto SIMD packs.
+    // Pose0 is the zero-based data source, all pose arrays and the energy array
+    // share its extent. makeIdxMap is intentionally not used here; SIMD mapping
+    // and the remainder loop come from SimdConcurrent.
+    struct HybridScorePoseKernel
+    {
+        static constexpr std::size_t maxForceFieldEntries = 34;
+
+        template<
+            typename T_Acc,
+            alpaka::concepts::IDataSource T_Ligand,
+            alpaka::concepts::IDataSource T_Protein,
+            alpaka::concepts::IDataSource T_ForceField,
+            alpaka::concepts::IDataSource T_Pose0,
+            alpaka::concepts::IDataSource T_Pose1,
+            alpaka::concepts::IDataSource T_Pose2,
+            alpaka::concepts::IDataSource T_Pose3,
+            alpaka::concepts::IDataSource T_Pose4,
+            alpaka::concepts::IDataSource T_Pose5,
+            alpaka::concepts::IDataSource T_Energies>
+        ALPAKA_FN_ACC void operator()(
+            T_Acc const& acc,
+            T_Ligand ligand,
+            T_Protein protein,
+            T_ForceField forceField,
+            T_Pose0 pose0,
+            T_Pose1 pose1,
+            T_Pose2 pose2,
+            T_Pose3 pose3,
+            T_Pose4 pose4,
+            T_Pose5 pose5,
+            T_Energies energies,
+            std::size_t ligandCount,
+            std::size_t proteinCount,
+            std::size_t numTypes) const
+        {
+            using namespace alpaka;
+
+            auto localForceField = onAcc::declareSharedMdArray<FFParams, uniqueId()>(
+                acc,
+                CVec<std::uint32_t, maxForceFieldEntries>{});
+            auto const localThreadIdx
+                = acc.getIdxWithin(alpaka::onAcc::origin::block, alpaka::onAcc::unit::threads);
+            auto const blockThreadCount
+                = acc.getExtentsOf(alpaka::onAcc::origin::block, alpaka::onAcc::unit::threads);
+            std::uint32_t const localId = static_cast<std::uint32_t>(localThreadIdx[0]);
+            std::uint32_t const numLocalThreads = static_cast<std::uint32_t>(blockThreadCount[0]);
+            std::uint32_t const typeCount = static_cast<std::uint32_t>(numTypes);
+            for(std::uint32_t i = localId; i < typeCount; i += numLocalThreads)
+                localForceField[i] = forceField[i];
+            onAcc::syncBlockThreads(acc);
+
+            HybridScorePose const score{
+                ligand.data(),
+                protein.data(),
+                localForceField.data(),
+                ligandCount,
+                proteinCount};
+
+            auto simdGrid = onAcc::SimdAlgo{onAcc::worker::threadsInGrid};
+            simdGrid.concurrent(
+                acc,
+                pose0.getExtents(),
+                [&](auto const&, auto ax, auto ay, auto az, auto tx, auto ty, auto tz, auto out)
+                { out = score(ax.load(), ay.load(), az.load(), tx.load(), ty.load(), tz.load()); },
+                pose0,
+                pose1,
+                pose2,
+                pose3,
+                pose4,
+                pose5,
+                energies);
+        }
+    };
+
     enum class Backend
     {
         Auto,
@@ -67,6 +439,35 @@ namespace
         Hip,
         Sycl
     };
+
+    enum class Impl
+    {
+        Direct,
+        Hybrid,
+        Transform
+    };
+
+    // Runtime selection of the scoring path, the build-time switch is the
+    // fallback when ALPAKA_MINIBUDE_IMPL is not set.
+    Impl resolveImpl()
+    {
+        if(char const* value = std::getenv("ALPAKA_MINIBUDE_IMPL"))
+        {
+            std::string const impl{value};
+            if(impl == "direct")
+                return Impl::Direct;
+            if(impl == "hybrid")
+                return Impl::Hybrid;
+            if(impl == "transform")
+                return Impl::Transform;
+            throw std::runtime_error("Unknown ALPAKA_MINIBUDE_IMPL value: " + impl);
+        }
+#if ALPAKA_MINIBUDE_USE_TRANSFORM
+        return Impl::Transform;
+#else
+        return Impl::Direct;
+#endif
+    }
 
     struct Config
     {
@@ -492,26 +893,106 @@ namespace
         auto const contextEnd = Clock::now();
         double const contextMs = elapsedMs(contextStart, contextEnd);
 
-        auto const scorePose = ScorePose{
+        [[maybe_unused]] auto const scorePose = ScorePose{
             ligandDevice.data(),
             proteinDevice.data(),
             forceFieldDevice.data(),
             problem.ligand.size(),
             problem.protein.size()};
 
+        if(problem.forceField.size() > DirectScorePoseKernel::maxForceFieldEntries)
+            throw std::runtime_error("miniBUDE deck has more force-field entries than the direct kernel supports");
+
+        // Launch configuration for the direct kernel. Block size 64 is the
+        // chosen config; ALPAKA_MINIBUDE_BLOCK=1 reproduces the native
+        // benchmark launch (ppwi=1, wgsize=1) for the control measurement.
+        std::size_t directBlockSize = 64;
+        if(char const* blockEnv = std::getenv("ALPAKA_MINIBUDE_BLOCK"))
+        {
+            auto const parsed = std::strtoul(blockEnv, nullptr, 10);
+            if(parsed > 0)
+                directBlockSize = static_cast<std::size_t>(parsed);
+        }
+        std::size_t const directNumFrames = (problem.nposes + directBlockSize - 1) / directBlockSize;
+        auto const directFrameSpec = onHost::FrameSpec{directNumFrames, directBlockSize, exec};
+
+        Impl const impl = resolveImpl();
+        // Same framespec machinery as onHost::transform / SimdTransformKernel.
+        // The hybrid kernel derives its SIMD mapping and the remainder loop from
+        // SimdAlgo, so it must be launched with this SIMD frame specification.
+        auto const hybridFrameSpec
+            = onHost::getSimdFrameSpec<float>(device, exec, onHost::getExtents(energiesDevice));
+        if(impl == Impl::Hybrid)
+        {
+            std::cerr << "framespec: frames=" << hybridFrameSpec.getNumFrames()
+                      << " frame_extents=" << hybridFrameSpec.getFrameExtents()
+                      << " elements_per_thread=" << alpaka::getNumElemPerThread<float>(device)
+                      << " impl=hybrid\n";
+        }
+
+        auto runScoreKernel = [&]()
+        {
+            switch(impl)
+            {
+            case Impl::Transform:
+                onHost::transform(
+                    queue,
+                    exec,
+                    energiesDevice,
+                    scorePose,
+                    pose0Device,
+                    pose1Device,
+                    pose2Device,
+                    pose3Device,
+                    pose4Device,
+                    pose5Device);
+                break;
+            case Impl::Hybrid:
+                queue.enqueue(
+                    hybridFrameSpec,
+                    alpaka::KernelBundle{
+                        HybridScorePoseKernel{},
+                        ligandDevice,
+                        proteinDevice,
+                        forceFieldDevice,
+                        pose0Device,
+                        pose1Device,
+                        pose2Device,
+                        pose3Device,
+                        pose4Device,
+                        pose5Device,
+                        energiesDevice,
+                        problem.ligand.size(),
+                        problem.protein.size(),
+                        problem.forceField.size()});
+                break;
+            case Impl::Direct:
+            default:
+                queue.enqueue(
+                    directFrameSpec,
+                    alpaka::KernelBundle{
+                        DirectScorePoseKernel{},
+                        static_cast<Atom const*>(ligandDevice.data()),
+                        static_cast<Atom const*>(proteinDevice.data()),
+                        static_cast<FFParams const*>(forceFieldDevice.data()),
+                        static_cast<float const*>(pose0Device.data()),
+                        static_cast<float const*>(pose1Device.data()),
+                        static_cast<float const*>(pose2Device.data()),
+                        static_cast<float const*>(pose3Device.data()),
+                        static_cast<float const*>(pose4Device.data()),
+                        static_cast<float const*>(pose5Device.data()),
+                        energiesDevice.data(),
+                        problem.ligand.size(),
+                        problem.protein.size(),
+                        problem.forceField.size(),
+                        problem.nposes});
+                break;
+            }
+        };
+
         for(std::size_t i = 0; i < warmupIterations; ++i)
         {
-            onHost::transform(
-                queue,
-                exec,
-                energiesDevice,
-                scorePose,
-                pose0Device,
-                pose1Device,
-                pose2Device,
-                pose3Device,
-                pose4Device,
-                pose5Device);
+            runScoreKernel();
             onHost::wait(queue);
         }
 
@@ -520,17 +1001,7 @@ namespace
         for(std::size_t i = 0; i < config.iterations; ++i)
         {
             auto const start = Clock::now();
-            onHost::transform(
-                queue,
-                exec,
-                energiesDevice,
-                scorePose,
-                pose0Device,
-                pose1Device,
-                pose2Device,
-                pose3Device,
-                pose4Device,
-                pose5Device);
+            runScoreKernel();
             onHost::wait(queue);
             auto const end = Clock::now();
             samples.push_back(elapsedMs(start, end));
