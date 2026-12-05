@@ -7,17 +7,36 @@
 
 #include "alpaka/Simd.hpp"
 #include "alpaka/Vec.hpp"
+#include "alpaka/core/Assert.hpp"
 #include "alpaka/core/common.hpp"
 #include "alpaka/functor.hpp"
+#include "alpaka/interface.hpp"
 #include "alpaka/mem/MdSpan.hpp"
 #include "alpaka/onAcc/Acc.hpp"
 #include "alpaka/onAcc/SimdAlgo.hpp"
+#include "alpaka/onHost/algo/internal/transformHeuristic.hpp"
 #include "alpaka/onHost/interface.hpp"
 #include "alpaka/onHost/logger/logger.hpp"
 #include "alpaka/trait.hpp"
 
+#include <algorithm>
+#include <array>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <sstream>
+#include <utility>
+#include <vector>
+
 namespace alpaka::onHost::internal
 {
+    /** Transform kernel specialised for one compile-time concurrency byte budget.
+     *
+     * The host selects the configuration and enqueues the matching kernel type.
+     * There is no runtime switch inside the kernel, so the compiler can allocate
+     * registers for the selected SIMD width / pipeline combination only.
+     */
+    template<uint32_t T_concurrencyBytes>
     struct SimdTransformKernel
     {
         ALPAKA_FN_ACC void operator()(
@@ -27,11 +46,13 @@ namespace alpaka::onHost::internal
             alpaka::concepts::IDataSource auto&&... inputs) const
         {
             auto simdGrid = onAcc::SimdAlgo{onAcc::worker::threadsInGrid};
+            auto const& extents = output.getExtents();
+
             if constexpr(isSpecializationOf_v<ALPAKA_TYPEOF(func), StencilFunc>)
             {
-                return simdGrid.concurrent(
+                simdGrid.template concurrent<T_concurrencyBytes>(
                     acc,
-                    output.getExtents(),
+                    extents,
                     [&](auto const& acc, auto out, auto&&... in)
                     { out = callFunctor(acc, func, ALPAKA_FORWARD(in)...); },
                     ALPAKA_FORWARD(output),
@@ -39,9 +60,9 @@ namespace alpaka::onHost::internal
             }
             else if constexpr(isSpecializationOf_v<ALPAKA_TYPEOF(func), ScalarFunc>)
             {
-                simdGrid.concurrent(
+                simdGrid.template concurrent<T_concurrencyBytes>(
                     acc,
-                    output.getExtents(),
+                    extents,
                     [&](auto const& acc, auto outPtr, auto const&... inPtr) constexpr
                     {
                         outPtr = loadAncExecuteScalarOp(
@@ -59,9 +80,9 @@ namespace alpaka::onHost::internal
             }
             else
             {
-                return simdGrid.concurrent(
+                simdGrid.template concurrent<T_concurrencyBytes>(
                     acc,
-                    output.getExtents(),
+                    extents,
                     [&](auto const& acc, auto out, auto const&... in) { out = callFunctor(acc, func, in.load()...); },
                     ALPAKA_FORWARD(output),
                     ALPAKA_FORWARD(inputs)...);
@@ -89,20 +110,80 @@ namespace alpaka::onHost::internal
     {
         auto extentMd = onHost::getExtents(out);
         using DataType = alpaka::GetValueType_t<ALPAKA_TYPEOF(out)>;
-        auto frameSpec = getSimdFrameSpec<DataType>(queue.getDevice(), exec, extentMd);
+        using ExtentVecType = ALPAKA_TYPEOF(extentMd);
+        auto device = queue.getDevice();
+        auto const props = device.getDeviceProperties();
+        using ApiType = ALPAKA_TYPEOF(alpaka::getApi(device));
+        using DeviceKindType = ALPAKA_TYPEOF(alpaka::getDeviceKind(device));
+        constexpr uint32_t fullSimdWidth = alpaka::getArchSimdWidth<DataType>(ApiType{}, DeviceKindType{});
+
+        auto enqueue = [&]<uint32_t T_concurrencyBytes>(auto const& frameSpec)
+        {
+            queue.enqueue(
+                frameSpec,
+                KernelBundle{
+                    SimdTransformKernel<T_concurrencyBytes>{},
+                    ALPAKA_FORWARD(out),
+                    ALPAKA_FORWARD(fn),
+                    ALPAKA_FORWARD(in)...});
+        };
+
+        auto dispatch = [&]<uint32_t... T_bytes>(
+                            std::integer_sequence<uint32_t, T_bytes...>,
+                            auto const& frameSpec,
+                            uint32_t bytes)
+        {
+            [[maybe_unused]] bool const dispatched
+                = ((bytes == T_bytes ? (enqueue.template operator()<T_bytes>(frameSpec), true) : false) || ...);
+            ALPAKA_ASSERT(dispatched);
+        };
+
+        constexpr uint32_t pipelineCount
+            = clampTransformPipelines(alpaka::getNumPipelines(ApiType{}, DeviceKindType{}));
+        constexpr uint64_t frameFactor = transformFrameFactor<std::decay_t<DeviceKindType>>();
+
+        uint32_t const numSm = std::max<uint32_t>(1u, props.multiProcessorCount);
+        uint32_t const warpSize = std::max<uint32_t>(1u, props.warpSize);
+        uint32_t const maxThreadsPerBlock = std::max<uint32_t>(1u, props.maxThreadsPerBlock);
+
+        TransformTuning tuning{};
+#if defined(ALPAKA_TRANSFORM_TUNING)
+        tuning = readTransformTuning();
+#endif
+
+        auto const plan = makeTransformPlan(
+            extentMd,
+            fullSimdWidth,
+            static_cast<uint32_t>(sizeof(DataType)),
+            warpSize,
+            numSm,
+            maxThreadsPerBlock,
+            frameFactor,
+            pipelineCount,
+            tuning);
+
+        auto const& c = plan.candidates[plan.selected];
+        auto const frameSpec = onHost::FrameSpec{c.numFrames, c.frameExtents, exec};
+        static_assert(
+            std::same_as<typename ALPAKA_TYPEOF(frameSpec)::index_type, alpaka::GetValueType_t<ExtentVecType>>,
+            "transform framespec index type must match the extent index type");
 
         ALPAKA_LOG_INFO(
             onHost::logger::memory,
             [&]()
             {
                 std::stringstream ss;
-                ss << "transform{ extents=" << extentMd << ", value_type=" << onHost::demangledName<DataType>() << ", "
-                   << frameSpec << ", fn=" << onHost::demangledName(fn) << " }";
+                ss << "transform{ extents=" << extentMd << ", value_type=" << onHost::demangledName<DataType>()
+                   << ", frames=" << c.numFrames << ", frameExtents=" << c.frameExtents
+                   << ", simdWidth=" << c.simdWidth << ", numPipelines=" << c.numPipelines
+                   << ", concurrencyBytes=" << c.concurrencyBytes << " }";
                 return ss.str();
             });
 
-        queue.enqueue(
+        dispatch(
+            typename MakeConcurrencyBytes<fullSimdWidth, static_cast<uint32_t>(sizeof(DataType)), pipelineCount>::
+                type{},
             frameSpec,
-            KernelBundle{SimdTransformKernel{}, ALPAKA_FORWARD(out), ALPAKA_FORWARD(fn), ALPAKA_FORWARD(in)...});
+            c.concurrencyBytes);
     }
 } // namespace alpaka::onHost::internal

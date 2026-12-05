@@ -1,0 +1,323 @@
+/* Copyright 2025 René Widera
+ * SPDX-License-Identifier: MPL-2.0
+ */
+
+#include <alpaka/alpaka.hpp>
+#include <alpaka/onHost/algo/internal/transformHeuristic.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+using namespace alpaka;
+
+namespace
+{
+    using Vec1u = Vec<uint32_t, 1>;
+    using Vec3u = Vec<uint32_t, 3>;
+    using Vec3u64 = Vec<uint64_t, 3>;
+
+    namespace heuristic = alpaka::onHost::internal;
+
+    template<typename T_ExtentVec>
+    auto planFor(
+        T_ExtentVec const& extentMd,
+        uint32_t fullSimdWidth,
+        uint32_t typeSize,
+        uint32_t warpSize,
+        uint32_t multiProcessorCount,
+        uint32_t maxThreadsPerBlock,
+        uint64_t frameFactor,
+        uint32_t availablePipelines,
+        heuristic::TransformTuning const& tuning = {})
+    {
+        return heuristic::makeTransformPlan(
+            extentMd,
+            fullSimdWidth,
+            typeSize,
+            warpSize,
+            multiProcessorCount,
+            maxThreadsPerBlock,
+            frameFactor,
+            availablePipelines,
+            tuning);
+    }
+
+    template<uint32_t... T_bytes>
+    std::vector<uint32_t> collectBytes(std::integer_sequence<uint32_t, T_bytes...>)
+    {
+        return {T_bytes...};
+    }
+} // namespace
+
+TEST_CASE("transform frame factor is compile-time device kind based", "[transform][heuristic]")
+{
+    // The runtime tuning knobs never change this compile-time map; only the macro does.
+#if !defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>() == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NumaCpu>() == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::AmdGpu>() == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NvidiaGpu>() == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::IntelGpu>() == 16u);
+#else
+    STATIC_REQUIRE(
+        heuristic::transformFrameFactor<deviceKind::Cpu>()
+        == heuristic::transformFrameFactor<deviceKind::NvidiaGpu>());
+#endif
+}
+
+TEST_CASE("transform pipeline ladder follows the available pipeline count", "[transform][heuristic]")
+{
+    auto const checkLadder = [](uint32_t available, std::vector<uint32_t> const& expected)
+    {
+        auto const ladder = heuristic::makeTransformPipeLadder(available);
+        REQUIRE(ladder.size == static_cast<uint32_t>(expected.size()));
+        for(std::size_t i = 0u; i < expected.size(); ++i)
+            CHECK(ladder.values[i] == expected[i]);
+    };
+
+    checkLadder(1u, {1u});
+    checkLadder(2u, {1u, 2u});
+    checkLadder(3u, {1u, 2u, 3u});
+    checkLadder(4u, {1u, 2u, 4u});
+    checkLadder(8u, {1u, 2u, 4u, 8u});
+    checkLadder(64u, {1u, 2u, 4u, 8u, 16u, 32u, 64u});
+}
+
+TEST_CASE("transform pipeline clamp keeps the ladder range", "[transform][heuristic]")
+{
+    STATIC_REQUIRE(heuristic::clampTransformPipelines(0u) == 1u);
+    STATIC_REQUIRE(heuristic::clampTransformPipelines(1u) == 1u);
+    STATIC_REQUIRE(heuristic::clampTransformPipelines(65u) == heuristic::transformMaxPipelines);
+    STATIC_REQUIRE(
+        heuristic::clampTransformPipelines(std::numeric_limits<uint32_t>::max())
+        == heuristic::transformMaxPipelines);
+    CHECK(heuristic::transformMaxPipelines == 64u);
+}
+
+TEST_CASE("transform saturation arithmetic does not wrap", "[transform][heuristic]")
+{
+    constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+
+    STATIC_REQUIRE(heuristic::saturatingMul(0u, max) == 0u);
+    STATIC_REQUIRE(heuristic::saturatingMul(2u, 3u) == 6u);
+    STATIC_REQUIRE(heuristic::saturatingMul(max, 2u) == max);
+    STATIC_REQUIRE(heuristic::saturatingMul(max, max) == max);
+    STATIC_REQUIRE(heuristic::largestPowerOfTwo(0u) == 1u);
+    STATIC_REQUIRE(heuristic::largestPowerOfTwo(1u) == 1u);
+    STATIC_REQUIRE(heuristic::largestPowerOfTwo(80u) == 64u);
+    STATIC_REQUIRE(heuristic::largestPowerOfTwo(max) == (uint64_t{1u} << 63u));
+
+    Vec3u64 const huge{max, 2u, 3u};
+    CHECK(heuristic::totalFrameCount(huge) == max);
+}
+
+TEST_CASE("transform candidate enumeration covers width one and every dispatch byte", "[transform][heuristic]")
+{
+    auto const checkCoverage = [&]<uint32_t T_width, uint32_t T_typeSize, uint32_t T_pipelines>()
+    {
+        using Sequence = typename heuristic::MakeConcurrencyBytes<T_width, T_typeSize, T_pipelines>::type;
+        auto const emitted = collectBytes(Sequence{});
+        auto const ladder = heuristic::makeTransformPipeLadder(T_pipelines);
+        auto const plan = planFor(Vec1u{262144u}, T_width, T_typeSize, 32u, 80u, 1024u, 8u, T_pipelines);
+
+        uint32_t widthCount = 0u;
+        for(uint32_t width = T_width;; width /= 2u)
+        {
+            ++widthCount;
+            if(width == 1u)
+                break;
+        }
+        CHECK(plan.candidates.size() == static_cast<std::size_t>(widthCount) * ladder.size);
+
+        bool hasWidthOne = false;
+        for(auto const& candidate : plan.candidates)
+        {
+            CHECK(candidate.elementsPerThread == candidate.simdWidth * candidate.numPipelines);
+            CHECK(candidate.concurrencyBytes == candidate.simdWidth * T_typeSize * candidate.numPipelines);
+            CHECK(std::find(emitted.begin(), emitted.end(), candidate.concurrencyBytes) != emitted.end());
+            if(candidate.simdWidth == 1u)
+                hasWidthOne = true;
+        }
+        CHECK(hasWidthOne);
+    };
+
+    checkCoverage.template operator()<8u, 4u, 4u>();
+    checkCoverage.template operator()<4u, 4u, 2u>();
+    checkCoverage.template operator()<2u, 8u, 1u>();
+    checkCoverage.template operator()<8u, 4u, 3u>();
+    checkCoverage.template operator()<8u, 8u, 8u>();
+}
+
+TEST_CASE("transform selection prefers the widest saturating configuration", "[transform][heuristic]")
+{
+    // CUDA-like device: SIMD 4, two pipelines, 32-wide warp, 80 SMs, factor 8.
+    auto const gpu = planFor(Vec1u{262144u}, 4u, 4u, 32u, 80u, 1024u, 8u, 2u);
+    CHECK(gpu.targetFrames == 640u);
+    CHECK(gpu.saturationTarget == 512u);
+    auto const& gpuCandidate = gpu.candidates[gpu.selected];
+    CHECK(gpuCandidate.saturates);
+    CHECK(gpuCandidate.simdWidth == 4u);
+    CHECK(gpuCandidate.numPipelines == 2u);
+    CHECK(gpuCandidate.totalFrames >= gpu.saturationTarget);
+
+    // CPU-like device: warp 1, eight cores, factor 1. One frame per core is reachable.
+    auto const cpu = planFor(Vec1u{8192u}, 8u, 4u, 1u, 8u, 1024u, 1u, 4u);
+    CHECK(cpu.targetFrames == 8u);
+    CHECK(cpu.saturationTarget == 8u);
+    auto const& cpuCandidate = cpu.candidates[cpu.selected];
+    CHECK(cpuCandidate.saturates);
+    CHECK(cpuCandidate.simdWidth == 8u);
+    CHECK(cpuCandidate.numPipelines == 4u);
+    CHECK(cpuCandidate.totalFrames >= cpu.saturationTarget);
+}
+
+TEST_CASE("transform width-one fallback when the target is unreachable", "[transform][heuristic]")
+{
+    // Extent below one SIMD width: no wider configuration can produce enough frames.
+    auto const tiny = planFor(Vec1u{3u}, 8u, 4u, 32u, 80u, 1024u, 8u, 4u);
+    auto const& candidate = tiny.candidates[tiny.selected];
+    CHECK_FALSE(candidate.saturates);
+    CHECK(candidate.simdWidth == 1u);
+    CHECK(candidate.numPipelines == 1u);
+    CHECK(candidate.elementsPerThread == 1u);
+}
+
+TEST_CASE("transform CPU and GPU frame factors change the target", "[transform][heuristic]")
+{
+    // Reaching the target must not force a wider width or a higher pipeline count when it is impossible.
+    auto const cpuTarget = heuristic::transformFrameFactor<deviceKind::Cpu>();
+    auto const gpuTarget = heuristic::transformFrameFactor<deviceKind::NvidiaGpu>();
+
+#if !defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
+    CHECK(cpuTarget == 1u);
+    CHECK(gpuTarget == 16u);
+#endif
+
+    auto const cpu = planFor(Vec1u{8192u}, 8u, 4u, 1u, 12u, 1024u, cpuTarget, 4u);
+    auto const gpu = planFor(Vec1u{8192u}, 8u, 4u, 1u, 12u, 1024u, gpuTarget, 4u);
+
+    CHECK(cpu.targetFrames == heuristic::saturatingMul(cpuTarget, 12u));
+    CHECK(gpu.targetFrames == heuristic::saturatingMul(gpuTarget, 12u));
+    CHECK(cpu.saturationTarget == heuristic::largestPowerOfTwo(cpu.targetFrames));
+    CHECK(gpu.saturationTarget == heuristic::largestPowerOfTwo(gpu.targetFrames));
+}
+
+TEST_CASE("transform target arithmetic saturates on overflow", "[transform][heuristic]")
+{
+    constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+
+    auto const plan = planFor(Vec1u{8192u}, 8u, 4u, 1u, 1000u, 1024u, max, 4u);
+    CHECK(plan.targetFrames == max);
+    CHECK(plan.saturationTarget == (uint64_t{1u} << 63u));
+    CHECK_FALSE(plan.candidates.empty());
+}
+
+TEST_CASE("transform handles large N-D extents without wrapping", "[transform][heuristic]")
+{
+    Vec3u64 const extent{40000u, 40000u, 40000u};
+    auto const plan = planFor(extent, 8u, 4u, 32u, 80u, 1024u, 8u, 4u);
+    REQUIRE_FALSE(plan.candidates.empty());
+    for(auto const& candidate : plan.candidates)
+        CHECK(candidate.totalFrames > 0u);
+}
+
+TEST_CASE("transform tuning overrides restrict the candidate scan", "[transform][heuristic]")
+{
+    heuristic::TransformTuning tuning{};
+    tuning.forceWidth = 2u;
+    tuning.forcePipes = 1u;
+    auto const forced = planFor(Vec1u{262144u}, 8u, 4u, 32u, 80u, 1024u, 8u, 4u, tuning);
+    auto const& forcedCandidate = forced.candidates[forced.selected];
+    CHECK(forcedCandidate.simdWidth == 2u);
+    CHECK(forcedCandidate.numPipelines == 1u);
+
+    heuristic::TransformTuning factorTuning{};
+    factorTuning.frameFactor = 16u;
+    auto const factored = planFor(Vec1u{262144u}, 8u, 4u, 32u, 80u, 1024u, 8u, 4u, factorTuning);
+    CHECK(factored.targetFrames == 16u * 80u);
+
+    // A forced combination that does not exist must fall back to the whole scan.
+    heuristic::TransformTuning bogus{};
+    bogus.forcePipes = 7u;
+    auto const fallback = planFor(Vec1u{262144u}, 8u, 4u, 32u, 80u, 1024u, 8u, 4u, bogus);
+    CHECK(fallback.selected < fallback.candidates.size());
+}
+
+TEST_CASE("transform saturation boundary includes the target exactly", "[transform][heuristic]")
+{
+    // extent 8 with one pipeline and warp one: the width-one candidate produces exactly eight frames,
+    // which equals the saturation target. Saturation is inclusive of the target.
+    auto const plan = planFor(Vec1u{8u}, 8u, 4u, 1u, 8u, 1024u, 1u, 1u);
+    CHECK(plan.targetFrames == 8u);
+    CHECK(plan.saturationTarget == 8u);
+
+    bool foundBoundary = false;
+    for(auto const& candidate : plan.candidates)
+    {
+        CHECK(candidate.saturates == (candidate.totalFrames >= plan.saturationTarget));
+        if(candidate.totalFrames == plan.saturationTarget)
+        {
+            foundBoundary = true;
+            CHECK(candidate.saturates);
+        }
+    }
+    CHECK(foundBoundary);
+}
+
+TEST_CASE("transform non power of two multiprocessor counts reach saturation", "[transform][heuristic]")
+{
+    for(uint32_t const multiProcessorCount : {12u, 68u})
+    {
+        CAPTURE(multiProcessorCount);
+        auto const plan = planFor(Vec1u{262144u}, 8u, 4u, 32u, multiProcessorCount, 1024u, 16u, 4u);
+        REQUIRE_FALSE(plan.candidates.empty());
+        CHECK(plan.selected < plan.candidates.size());
+        CHECK(plan.saturationTarget == heuristic::largestPowerOfTwo(plan.targetFrames));
+
+        auto const& candidate = plan.candidates[plan.selected];
+        CHECK(candidate.saturates);
+        CHECK(candidate.totalFrames >= plan.saturationTarget);
+    }
+}
+
+TEST_CASE("transform production default selects a deterministic GPU configuration", "[transform][heuristic]")
+{
+    // GH200-like property vector with the production frame factor for GPU-like devices.
+    auto const factor = heuristic::transformFrameFactor<deviceKind::NvidiaGpu>();
+    auto const makePlan = [&]
+    {
+        return planFor(Vec1u{262144u}, 4u, 4u, 32u, 132u, 1024u, factor, 2u);
+    };
+
+    auto const plan = makePlan();
+    CHECK(plan.targetFrames == heuristic::saturatingMul(factor, 132u));
+    auto const& candidate = plan.candidates[plan.selected];
+    CHECK(candidate.saturates);
+    CHECK(candidate.simdWidth == 4u);
+    CHECK(candidate.numPipelines == 1u);
+    CHECK(candidate.elementsPerThread == 4u);
+    CHECK(candidate.totalFrames == plan.saturationTarget);
+
+    auto const repeat = makePlan();
+    CHECK(repeat.selected == plan.selected);
+    CHECK(repeat.candidates[repeat.selected].simdWidth == candidate.simdWidth);
+    CHECK(repeat.candidates[repeat.selected].numPipelines == candidate.numPipelines);
+    CHECK(repeat.candidates[repeat.selected].elementsPerThread == candidate.elementsPerThread);
+}
+
+TEST_CASE("transform selection is deterministic", "[transform][heuristic]")
+{
+    auto const first = planFor(Vec3u{93u, 7u, 4111u}, 8u, 4u, 32u, 80u, 1024u, 8u, 4u);
+    for(uint32_t repeat = 0u; repeat < 3u; ++repeat)
+    {
+        auto const plan = planFor(Vec3u{93u, 7u, 4111u}, 8u, 4u, 32u, 80u, 1024u, 8u, 4u);
+        CHECK(plan.selected == first.selected);
+        CHECK(
+            heuristic::selectTransformCandidate(plan.candidates)
+            == heuristic::selectTransformCandidate(plan.candidates));
+    }
+}

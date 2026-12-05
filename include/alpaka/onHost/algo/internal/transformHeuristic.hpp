@@ -1,0 +1,418 @@
+/* Copyright 2025 René Widera
+ * SPDX-License-Identifier: MPL-2.0
+ */
+
+#pragma once
+
+#include "alpaka/core/Assert.hpp"
+#include "alpaka/onHost/internal/interface.hpp"
+#include "alpaka/tag.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <type_traits>
+#include <vector>
+
+#if defined(ALPAKA_TRANSFORM_TUNING)
+#    include <cstdlib>
+#endif
+
+namespace alpaka::onHost::internal
+{
+    /** Upper bound for the compile-time pipeline ladder.
+     *
+     * The real backend pipeline counts are small (1, 2, 4 or 8). The bound keeps the template recursion that
+     * builds the concurrency-byte list finite even for a hostile override of a backend pipeline count.
+     */
+    inline constexpr uint32_t transformMaxPipelines = 64u;
+    inline constexpr std::size_t transformMaxPipeLadderLength = 40u;
+
+    /** Clamp a backend pipeline count into the supported ladder range. */
+    constexpr uint32_t clampTransformPipelines(uint32_t availablePipelines)
+    {
+        return std::min<uint32_t>(std::max<uint32_t>(1u, availablePipelines), transformMaxPipelines);
+    }
+
+    /** Multiply two unsigned 64-bit values and saturate at the maximum instead of wrapping. */
+    constexpr uint64_t saturatingMul(uint64_t lhs, uint64_t rhs)
+    {
+        if(lhs != 0u && rhs > std::numeric_limits<uint64_t>::max() / lhs)
+            return std::numeric_limits<uint64_t>::max();
+        return lhs * rhs;
+    }
+
+    /** Largest power of two that is not larger than @p value, at least one. */
+    constexpr uint64_t largestPowerOfTwo(uint64_t value)
+    {
+        uint64_t result = 1u;
+        while(result <= value / 2u)
+            result <<= 1u;
+        return result;
+    }
+
+    /** Saturating product of the frame counts of a frame schedule.
+     *
+     * The frame counts are stored in the extent vector, so the dimension is known at compile time. A product that
+     * would overflow is saturated instead of wrapping.
+     */
+    template<typename T_ExtentVec>
+    constexpr uint64_t totalFrameCount(T_ExtentVec const& numFrames)
+    {
+        uint64_t result = 1u;
+        for(uint32_t d = 0u; d < T_ExtentVec::dim(); ++d)
+            result = saturatingMul(result, static_cast<uint64_t>(numFrames[d]));
+        return result;
+    }
+
+    /** Ladder of pipeline counts derived from the backend's available count.
+     *
+     * The ladder contains the powers of two 1, 2, 4, ... up to the available count. If the available count is not a
+     * power of two, it is appended as the final rung. The value one is always present, so the single-pipeline
+     * configuration is always a candidate.
+     */
+    struct TransformPipeLadder
+    {
+        std::array<uint32_t, transformMaxPipeLadderLength> values{};
+        uint32_t size{};
+    };
+
+    constexpr TransformPipeLadder makeTransformPipeLadder(uint32_t availablePipelines)
+    {
+        TransformPipeLadder ladder{};
+        uint32_t const available = std::max<uint32_t>(1u, availablePipelines);
+
+        uint32_t pipe = 1u;
+        while(pipe <= available && ladder.size < transformMaxPipeLadderLength)
+        {
+            ladder.values[ladder.size] = pipe;
+            ++ladder.size;
+            if(pipe > available / 2u)
+                break;
+            pipe *= 2u;
+        }
+
+        if(ladder.size == 0u)
+        {
+            ladder.values[0] = 1u;
+            ladder.size = 1u;
+        }
+        else if(ladder.values[ladder.size - 1u] != available && ladder.size < transformMaxPipeLadderLength)
+        {
+            ladder.values[ladder.size] = available;
+            ++ladder.size;
+        }
+        return ladder;
+    }
+
+    template<typename T_Sequence, uint32_t T_width, uint32_t T_typeSize, uint32_t T_availablePipelines>
+    struct ContinueTransformConcurrencyWidths;
+
+    /** Compile-time list of the concurrency byte budgets that the transform dispatch may instantiate.
+     *
+     * For every SIMD width from @p T_width down to one, the byte budget @c width * typeSize * pipelines is emitted
+     * for every rung of the pipeline ladder. The enumeration matches makeTransformPlan() exactly, so the runtime
+     * selection can never dispatch a byte budget that was not instantiated.
+     */
+    template<
+        uint32_t T_width,
+        uint32_t T_typeSize,
+        uint32_t T_availablePipelines,
+        uint32_t T_pipe = 1u,
+        uint32_t... T_bytes>
+    struct MakeConcurrencyBytes;
+
+    template<
+        uint32_t T_width,
+        uint32_t T_typeSize,
+        uint32_t T_availablePipelines,
+        uint32_t T_pipe,
+        uint32_t... T_bytes>
+    requires(T_width != 0u && T_pipe <= T_availablePipelines)
+    struct MakeConcurrencyBytes<T_width, T_typeSize, T_availablePipelines, T_pipe, T_bytes...>
+    {
+        using type = typename MakeConcurrencyBytes<
+            T_width,
+            T_typeSize,
+            T_availablePipelines,
+            T_pipe * 2u,
+            T_bytes...,
+            static_cast<uint32_t>(static_cast<uint64_t>(T_width) * T_typeSize * T_pipe)>::type;
+    };
+
+    template<
+        uint32_t T_width,
+        uint32_t T_typeSize,
+        uint32_t T_availablePipelines,
+        uint32_t T_pipe,
+        uint32_t... T_bytes>
+    requires(T_width != 0u && T_pipe > T_availablePipelines)
+    struct MakeConcurrencyBytes<T_width, T_typeSize, T_availablePipelines, T_pipe, T_bytes...>
+    {
+    private:
+        /* The last emitted rung is either the available count itself (a power of two) or the previous power of two
+         * that is smaller than the available count. Only the latter case still needs the available value. */
+        static constexpr bool terminalAlreadyEmitted = (T_pipe / 2u == T_availablePipelines);
+        using accumulated = std::conditional_t<
+            terminalAlreadyEmitted,
+            std::integer_sequence<uint32_t, T_bytes...>,
+            std::integer_sequence<
+                uint32_t,
+                T_bytes...,
+                static_cast<uint32_t>(static_cast<uint64_t>(T_width) * T_typeSize * T_availablePipelines)>>;
+
+    public:
+        using type =
+            typename ContinueTransformConcurrencyWidths<accumulated, T_width, T_typeSize, T_availablePipelines>::type;
+    };
+
+    template<uint32_t T_typeSize, uint32_t T_availablePipelines, uint32_t T_pipe, uint32_t... T_bytes>
+    struct MakeConcurrencyBytes<0u, T_typeSize, T_availablePipelines, T_pipe, T_bytes...>
+    {
+        using type = std::integer_sequence<uint32_t, T_bytes...>;
+    };
+
+    template<uint32_t... T_bytes, uint32_t T_width, uint32_t T_typeSize, uint32_t T_availablePipelines>
+    struct ContinueTransformConcurrencyWidths<
+        std::integer_sequence<uint32_t, T_bytes...>,
+        T_width,
+        T_typeSize,
+        T_availablePipelines>
+    {
+        using type =
+            typename MakeConcurrencyBytes<T_width / 2u, T_typeSize, T_availablePipelines, 1u, T_bytes...>::type;
+    };
+
+    /** Compile-time frame-count factor for the transform scheduling target.
+     *
+     * CPU-like devices use one frame per scheduling unit. GPU-like devices multiply the scheduling unit count by
+     * sixteen to keep enough independent frames in flight. Sixteen comes from a cross-device scan (GH200, 2080 Ti,
+     * GV100, Radeon VII, Arc) as the only factor passing the per-device performance floor; it is not selected by
+     * vendor. The factor can be overridden for experiments with the ALPAKA_TRANSFORM_FRAME_FACTOR compile-time macro.
+     */
+    template<typename T_DeviceKind>
+    consteval uint64_t transformFrameFactor()
+    {
+#if defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
+        return static_cast<uint64_t>(ALPAKA_TRANSFORM_FRAME_FACTOR);
+#else
+        if constexpr(
+            std::is_same_v<T_DeviceKind, alpaka::deviceKind::Cpu>
+            || std::is_same_v<T_DeviceKind, alpaka::deviceKind::NumaCpu>)
+            return 1u;
+        else
+            return 16u;
+#endif
+    }
+
+    /** Runtime tuning knobs for the candidate scan.
+     *
+     * The defaults are empty and leave production behaviour unchanged. They are only populated from the environment
+     * when ALPAKA_TRANSFORM_TUNING is defined.
+     */
+    struct TransformTuning
+    {
+        std::optional<uint32_t> forceWidth;
+        std::optional<uint32_t> forcePipes;
+        std::optional<uint64_t> frameFactor;
+    };
+
+#if defined(ALPAKA_TRANSFORM_TUNING)
+    inline std::optional<uint64_t> transformEnvUint64(char const* name)
+    {
+        char const* const value = std::getenv(name);
+        if(value == nullptr || value[0] == '\0')
+            return std::nullopt;
+        char* end = nullptr;
+        unsigned long long const parsed = std::strtoull(value, &end, 10);
+        if(end == value)
+            return std::nullopt;
+        return static_cast<uint64_t>(parsed);
+    }
+
+    /** Read the experimental transform tuning overrides from the environment. */
+    inline TransformTuning readTransformTuning()
+    {
+        TransformTuning tuning{};
+        if(auto const value = transformEnvUint64("ALPAKA_TRANSFORM_FORCE_WIDTH"))
+            tuning.forceWidth = static_cast<uint32_t>(*value);
+        if(auto const value = transformEnvUint64("ALPAKA_TRANSFORM_FORCE_PIPES"))
+            tuning.forcePipes = static_cast<uint32_t>(*value);
+        if(auto const value = transformEnvUint64("ALPAKA_TRANSFORM_FRAME_FACTOR"))
+            tuning.frameFactor = *value;
+        return tuning;
+    }
+#endif
+
+    /** One candidate SIMD width / pipeline combination together with its frame schedule. */
+    template<typename T_ExtentVec>
+    struct TransformCandidate
+    {
+        uint32_t simdWidth{};
+        uint32_t numPipelines{};
+        uint32_t elementsPerThread{};
+        uint32_t concurrencyBytes{};
+        uint64_t totalFrames{};
+        bool saturates{};
+        T_ExtentVec frameExtents{};
+        T_ExtentVec numFrames{};
+    };
+
+    /** Complete candidate scan and the selected candidate. */
+    template<typename T_ExtentVec>
+    struct TransformPlan
+    {
+        std::vector<TransformCandidate<T_ExtentVec>> candidates{};
+        std::size_t selected{};
+        uint64_t targetFrames{};
+        uint64_t saturationTarget{};
+    };
+
+    /** Generic preference order for two transform candidates.
+     *
+     * A saturating candidate always wins. Among saturating candidates the wider SIMD width wins, then the larger
+     * pipeline count (more instruction-level parallelism while the frame target is still met). If nothing
+     * saturates, the candidate with the smallest elements per thread wins, with the SIMD width one as the final
+     * tie-breaker. There are no vendor-specific branches.
+     */
+    template<typename T_ExtentVec>
+    constexpr bool preferTransformCandidate(
+        TransformCandidate<T_ExtentVec> const& lhs,
+        TransformCandidate<T_ExtentVec> const& rhs)
+    {
+        if(lhs.saturates != rhs.saturates)
+            return lhs.saturates;
+        if(lhs.saturates)
+        {
+            if(lhs.simdWidth != rhs.simdWidth)
+                return lhs.simdWidth > rhs.simdWidth;
+            return lhs.numPipelines > rhs.numPipelines;
+        }
+        if(lhs.elementsPerThread != rhs.elementsPerThread)
+            return lhs.elementsPerThread < rhs.elementsPerThread;
+        if(lhs.simdWidth != rhs.simdWidth)
+            return lhs.simdWidth < rhs.simdWidth;
+        return lhs.numPipelines < rhs.numPipelines;
+    }
+
+    template<typename T_ExtentVec>
+    inline bool matchesTransformTuning(TransformCandidate<T_ExtentVec> const& candidate, TransformTuning const& tuning)
+    {
+        if(tuning.forceWidth.has_value() && candidate.simdWidth != *tuning.forceWidth)
+            return false;
+        if(tuning.forcePipes.has_value() && candidate.numPipelines != *tuning.forcePipes)
+            return false;
+        return true;
+    }
+
+    /** Select one candidate from a scan.
+     *
+     * The tuning overrides restrict the scan to the forced width and/or pipeline count. When no candidate matches a
+     * forced combination the whole scan is used again, so a mistyped experiment value cannot disable dispatch.
+     */
+    template<typename T_ExtentVec>
+    inline std::size_t selectTransformCandidate(
+        std::vector<TransformCandidate<T_ExtentVec>> const& candidates,
+        TransformTuning const& tuning = {})
+    {
+        ALPAKA_ASSERT(!candidates.empty());
+        if(candidates.empty())
+            return 0u;
+
+        std::size_t best = candidates.size();
+        for(std::size_t i = 0u; i < candidates.size(); ++i)
+        {
+            if(!matchesTransformTuning(candidates[i], tuning))
+                continue;
+            if(best == candidates.size() || preferTransformCandidate(candidates[i], candidates[best]))
+                best = i;
+        }
+
+        if(best == candidates.size())
+        {
+            best = 0u;
+            for(std::size_t i = 1u; i < candidates.size(); ++i)
+                if(preferTransformCandidate(candidates[i], candidates[best]))
+                    best = i;
+        }
+        return best;
+    }
+
+    /** Enumerate every width/pipeline candidate for a problem and select one.
+     *
+     * @param extentMd problem extents
+     * @param fullSimdWidth SIMD width in elements of the widest candidate
+     * @param typeSize element size in bytes
+     * @param warpSizeIn device warp/subgroup size
+     * @param multiProcessorCountIn device scheduling-unit count
+     * @param maxThreadsPerBlockIn device thread-block limit
+     * @param frameFactor compile-time frame factor (one for CPU-like devices, sixteen for GPU-like devices)
+     * @param availablePipelines backend pipeline count; the pipeline ladder is derived from it
+     * @param tuning optional runtime overrides for experiments
+     *
+     * The factor-scaled target is passed directly to computeSimdFrameSchedule(), which rounds it down to a power of
+     * two internally. Selection compares against that same effective target, so a non power-of-two scheduling-unit
+     * count does not force an unreachable target.
+     */
+    template<typename T_ExtentVec>
+    TransformPlan<T_ExtentVec> makeTransformPlan(
+        T_ExtentVec const& extentMd,
+        uint32_t fullSimdWidth,
+        uint32_t typeSize,
+        uint32_t warpSizeIn,
+        uint32_t multiProcessorCountIn,
+        uint32_t maxThreadsPerBlockIn,
+        uint64_t frameFactor,
+        uint32_t availablePipelines,
+        TransformTuning const& tuning = {})
+    {
+        TransformPlan<T_ExtentVec> plan{};
+
+        uint64_t factor = tuning.frameFactor.value_or(frameFactor);
+        if(factor == 0u)
+            factor = 1u;
+        uint64_t const multiProcessorCount = static_cast<uint64_t>(std::max<uint32_t>(1u, multiProcessorCountIn));
+        plan.targetFrames = saturatingMul(factor, multiProcessorCount);
+        plan.saturationTarget = std::max<uint64_t>(1u, largestPowerOfTwo(plan.targetFrames));
+
+        auto const ladder = makeTransformPipeLadder(clampTransformPipelines(availablePipelines));
+        uint32_t const widthStart = std::max<uint32_t>(1u, fullSimdWidth);
+        uint32_t const warpSize = std::max<uint32_t>(1u, warpSizeIn);
+        uint32_t const maxThreadsPerBlock = std::max<uint32_t>(1u, maxThreadsPerBlockIn);
+
+        for(uint32_t width = widthStart;; width /= 2u)
+        {
+            for(uint32_t p = 0u; p < ladder.size; ++p)
+            {
+                uint32_t const numPipelines = ladder.values[p];
+                uint64_t const elementsPerThread = static_cast<uint64_t>(width) * numPipelines;
+                auto const schedule = computeSimdFrameSchedule(
+                    extentMd,
+                    elementsPerThread,
+                    warpSize,
+                    plan.targetFrames,
+                    maxThreadsPerBlock);
+                uint64_t const totalFrames = totalFrameCount(schedule.numFrames);
+
+                plan.candidates.push_back(
+                    TransformCandidate<T_ExtentVec>{
+                        width,
+                        numPipelines,
+                        static_cast<uint32_t>(elementsPerThread),
+                        static_cast<uint32_t>(static_cast<uint64_t>(width) * typeSize * numPipelines),
+                        totalFrames,
+                        totalFrames >= plan.saturationTarget,
+                        schedule.frameExtents,
+                        schedule.numFrames});
+            }
+            if(width == 1u)
+                break;
+        }
+
+        plan.selected = selectTransformCandidate(plan.candidates, tuning);
+        return plan;
+    }
+} // namespace alpaka::onHost::internal
