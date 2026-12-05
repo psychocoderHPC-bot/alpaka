@@ -104,6 +104,12 @@ endfunction()
 
 alpaka_add_test_target(unit_test_ ${CMAKE_CURRENT_SOURCE_DIR}/unit/**)
 
+# The frame-factor override test must be compiled with a non-default macro value.
+# All other targets keep the production default.
+target_compile_definitions(
+    unit_test_algorithm_transformFrameFactorMacro
+    PRIVATE ALPAKA_TRANSFORM_FRAME_FACTOR=7)
+
 # Expectations come from configuration, independently of compiler feature macros.
 target_compile_definitions(
     unit_test_core_openmp
