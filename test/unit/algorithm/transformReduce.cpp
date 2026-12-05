@@ -232,8 +232,14 @@ TEMPLATE_LIST_TEST_CASE("transformReduce", "", TestBackends)
             TestWithMdSpan{}));
 
     // different extents for testing
-    auto extentMdList
-        = std::make_tuple(Vec{5, 7, 3, 11}, Vec{93, 7, 123}, Vec{5, 7, 4111}, Vec{5, 7, 3}, Vec{7, 3}, Vec{3});
+    auto extentMdList = std::make_tuple(
+        Vec{5, 7, 3, 11},
+        Vec{93, 7, 123},
+        Vec{5, 7, 4111},
+        Vec{93, 7, 4111},
+        Vec{5, 7, 3},
+        Vec{7, 3},
+        Vec{3});
 
     std::apply([&](auto... extents) { (prepareTest<DataType>(cfg, extents, setups), ...); }, extentMdList);
 }
@@ -368,8 +374,14 @@ TEMPLATE_LIST_TEST_CASE("transformReduce generator", "", TestBackends)
             TestWithGenerator{}));
 
     // different extents for testing
-    auto extentMdList
-        = std::make_tuple(Vec{5, 7, 3, 11}, Vec{93, 7, 123}, Vec{5, 7, 4111}, Vec{5, 7, 3}, Vec{7, 3}, Vec{3});
+    auto extentMdList = std::make_tuple(
+        Vec{5, 7, 3, 11},
+        Vec{93, 7, 123},
+        Vec{5, 7, 4111},
+        Vec{93, 7, 4111},
+        Vec{5, 7, 3},
+        Vec{7, 3},
+        Vec{3});
 
     std::apply([&](auto... extents) { (prepareTest<DataType>(cfg, extents, setups), ...); }, extentMdList);
 }
@@ -534,8 +546,14 @@ TEMPLATE_LIST_TEST_CASE("onAcc transformReduce", "", TestBackends)
             std::make_pair(std::plus{}, std::plus{}),
             TestOnAccWithMdSpan{}));
 
-    auto extentMdList
-        = std::make_tuple(Vec{5, 7, 3, 11}, Vec{93, 7, 123}, Vec{5, 7, 4111}, Vec{5, 7, 3}, Vec{7, 3}, Vec{3});
+    auto extentMdList = std::make_tuple(
+        Vec{5, 7, 3, 11},
+        Vec{93, 7, 123},
+        Vec{5, 7, 4111},
+        Vec{93, 7, 4111},
+        Vec{5, 7, 3},
+        Vec{7, 3},
+        Vec{3});
 
     std::apply([&](auto... extents) { (prepareOnAccTest<DataType>(cfg, extents, setups), ...); }, extentMdList);
 }

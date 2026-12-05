@@ -304,7 +304,36 @@ namespace alpaka
                             else
                                 return std::max(a, b);
                         }));
-                    prop.multiProcessorCount = dev.get_info<sycl::info::device::max_compute_units>();
+                    auto const maxComputeUnits
+                        = static_cast<uint32_t>(dev.get_info<sycl::info::device::max_compute_units>());
+                    prop.multiProcessorCount = maxComputeUnits;
+                    if constexpr(T_DeviceKind{} == deviceKind::intelGpu)
+                    {
+                        /* SYCL reports the number of execution units (EUs) for Intel GPUs in max_compute_units.
+                         * alpaka expects an SM/CU-like count, so report the number of Xe-cores instead. Each Xe-core
+                         * is one subslice, hence Xe-cores = gpu_slices * gpu_subslices_per_slice.
+                         */
+#    if defined(SYCL_EXT_INTEL_DEVICE_INFO)
+                        auto const xeCores = static_cast<uint32_t>(
+                            dev.get_info<sycl::ext::intel::info::device::gpu_slices>()
+                            * dev.get_info<sycl::ext::intel::info::device::gpu_subslices_per_slice>());
+                        if(xeCores > 0u)
+                        {
+                            prop.multiProcessorCount = xeCores;
+                        }
+                        else
+                        {
+                            auto const eusPerSubslice
+                                = dev.get_info<sycl::ext::intel::info::device::gpu_eu_count_per_subslice>();
+                            if(eusPerSubslice > 0u)
+                                prop.multiProcessorCount = std::max(1u, maxComputeUnits / eusPerSubslice);
+                        }
+#    else
+                        // Fallback without the Intel device-info extension: a Xe-core contains 16 EUs.
+                        constexpr uint32_t eusPerXeCore = 16u;
+                        prop.multiProcessorCount = std::max(1u, maxComputeUnits / eusPerXeCore);
+#    endif
+                    }
                     prop.globalMemCapacityBytes = dev.get_info<sycl::info::device::global_mem_size>();
                     prop.sharedMemPerBlockBytes = dev.get_info<sycl::info::device::local_mem_size>();
 
