@@ -18,12 +18,13 @@ TEST_CASE("ALPAKA_TRANSFORM_FRAME_FACTOR macro sets cpu and gpu factor", "[trans
     SKIP("compile this target with -DALPAKA_TRANSFORM_FRAME_FACTOR=7");
 #else
     STATIC_REQUIRE(ALPAKA_TRANSFORM_FRAME_FACTOR == 7);
-    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>() == 7u);
-    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NumaCpu>() == 7u);
-    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NvidiaGpu>() == 7u);
-    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::AmdGpu>() == 7u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(32u) == 7u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NumaCpu>(32u) == 7u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(64u) == 7u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NvidiaGpu>(32u) == 7u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::AmdGpu>(32u) == 7u);
 
-    CHECK(heuristic::transformFrameFactor<deviceKind::Cpu>() == 7u);
-    CHECK(heuristic::transformFrameFactor<deviceKind::NvidiaGpu>() == 7u);
+    CHECK(heuristic::transformFrameFactor<deviceKind::Cpu>(32u) == 7u);
+    CHECK(heuristic::transformFrameFactor<deviceKind::NvidiaGpu>(32u) == 7u);
 #endif
 }

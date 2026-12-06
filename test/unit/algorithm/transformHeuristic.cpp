@@ -57,15 +57,40 @@ TEST_CASE("transform frame factor is compile-time device kind based", "[transfor
 {
     // The runtime tuning knobs never change this compile-time map; only the macro does.
 #if !defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
-    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>() == 1u);
-    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NumaCpu>() == 1u);
-    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::AmdGpu>() == 16u);
-    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NvidiaGpu>() == 16u);
-    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::IntelGpu>() == 16u);
+    // AVX2-sized CPU vectors keep one frame per scheduling unit.
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(32u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NumaCpu>(32u) == 1u);
+    // AVX-512-sized CPU vectors use the high target as well.
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(64u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NumaCpu>(64u) == 16u);
+    // GPUs always use the high target.
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::AmdGpu>(32u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NvidiaGpu>(32u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::IntelGpu>(32u) == 16u);
 #else
     STATIC_REQUIRE(
-        heuristic::transformFrameFactor<deviceKind::Cpu>()
-        == heuristic::transformFrameFactor<deviceKind::NvidiaGpu>());
+        heuristic::transformFrameFactor<deviceKind::Cpu>(32u)
+        == heuristic::transformFrameFactor<deviceKind::NvidiaGpu>(32u));
+    STATIC_REQUIRE(
+        heuristic::transformFrameFactor<deviceKind::Cpu>(64u)
+        == heuristic::transformFrameFactor<deviceKind::NvidiaGpu>(64u));
+#endif
+}
+
+TEST_CASE("transform AVX-512 CPU factor is guarded by problem size", "[transform][heuristic]")
+{
+#if !defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
+    // AVX2 CPU vectors never use the high target.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(32u, 65536u, 28u) == 1u);
+    // AVX-512 CPU vectors need at least 1024 elements and 16 elements per scheduling unit.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 512u, 28u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 4095u, 28u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 4096u, 28u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 4096u, 28u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 8191u, 512u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 8192u, 512u) == 16u);
+    // GPUs ignore the work guard.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::NvidiaGpu>(32u, 256u, 80u) == 16u);
 #endif
 }
 
@@ -188,8 +213,8 @@ TEST_CASE("transform width-one fallback when the target is unreachable", "[trans
 TEST_CASE("transform CPU and GPU frame factors change the target", "[transform][heuristic]")
 {
     // Reaching the target must not force a wider width or a higher pipeline count when it is impossible.
-    auto const cpuTarget = heuristic::transformFrameFactor<deviceKind::Cpu>();
-    auto const gpuTarget = heuristic::transformFrameFactor<deviceKind::NvidiaGpu>();
+    auto const cpuTarget = heuristic::transformFrameFactor<deviceKind::Cpu>(32u);
+    auto const gpuTarget = heuristic::transformFrameFactor<deviceKind::NvidiaGpu>(16u);
 
 #if !defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
     CHECK(cpuTarget == 1u);
@@ -286,7 +311,7 @@ TEST_CASE("transform non power of two multiprocessor counts reach saturation", "
 TEST_CASE("transform production default selects a deterministic GPU configuration", "[transform][heuristic]")
 {
     // GH200-like property vector with the production frame factor for GPU-like devices.
-    auto const factor = heuristic::transformFrameFactor<deviceKind::NvidiaGpu>();
+    auto const factor = heuristic::transformFrameFactor<deviceKind::NvidiaGpu>(16u);
     auto const makePlan = [&] { return planFor(Vec1u{262144u}, 4u, 4u, 32u, 132u, 1024u, factor, 2u); };
 
     auto const plan = makePlan();

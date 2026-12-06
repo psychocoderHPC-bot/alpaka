@@ -140,11 +140,15 @@ namespace alpaka::onHost::internal
 
         constexpr uint32_t pipelineCount
             = clampTransformPipelines(alpaka::getNumPipelines(ApiType{}, DeviceKindType{}));
-        constexpr uint64_t frameFactor = transformFrameFactor<std::decay_t<DeviceKindType>>();
 
         uint32_t const numSm = std::max<uint32_t>(1u, props.multiProcessorCount);
         uint32_t const warpSize = std::max<uint32_t>(1u, props.warpSize);
         uint32_t const maxThreadsPerBlock = std::max<uint32_t>(1u, props.maxThreadsPerBlock);
+
+        uint64_t const frameFactor = transformFrameFactorForExtent<std::decay_t<DeviceKindType>>(
+            fullSimdWidth * static_cast<uint32_t>(sizeof(DataType)),
+            totalElementCount(extentMd),
+            static_cast<uint64_t>(numSm));
 
         TransformTuning tuning{};
 #if defined(ALPAKA_TRANSFORM_TUNING)

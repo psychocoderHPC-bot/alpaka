@@ -68,6 +68,19 @@ namespace alpaka::onHost::internal
         return result;
     }
 
+    /** Saturating product of the problem extents.
+     *
+     * The work size decides whether the CPU AVX-512 frame target is worth its extra frames.
+     */
+    template<typename T_ExtentVec>
+    constexpr uint64_t totalElementCount(T_ExtentVec const& extentMd)
+    {
+        uint64_t result = 1u;
+        for(uint32_t d = 0u; d < T_ExtentVec::dim(); ++d)
+            result = saturatingMul(result, static_cast<uint64_t>(extentMd[d]));
+        return result;
+    }
+
     /** Ladder of pipeline counts derived from the backend's available count.
      *
      * The ladder contains the powers of two 1, 2, 4, ... up to the available count. If the available count is not a
@@ -186,25 +199,59 @@ namespace alpaka::onHost::internal
             typename MakeConcurrencyBytes<T_width / 2u, T_typeSize, T_availablePipelines, 1u, T_bytes...>::type;
     };
 
-    /** Compile-time frame-count factor for the transform scheduling target.
+    /** Compile-time frame-count factor for a device kind and SIMD register width.
      *
-     * CPU-like devices use one frame per scheduling unit. GPU-like devices multiply the scheduling unit count by
-     * sixteen to keep enough independent frames in flight. Sixteen comes from a cross-device scan (GH200, 2080 Ti,
-     * GV100, Radeon VII, Arc) as the only factor passing the per-device performance floor; it is not selected by
-     * vendor. The factor can be overridden for experiments with the ALPAKA_TRANSFORM_FRAME_FACTOR compile-time macro.
+     * GPU-like devices multiply the scheduling unit count by sixteen to keep enough independent frames in flight.
+     * The value sixteen comes from a cross-device scan (GH200, 2080 Ti, GV100, V100, Radeon VII, Arc) and does not
+     * depend on the vendor. CPU-like devices use one frame per scheduling unit for AVX2-sized vectors. AVX-512-sized
+     * vectors need the same high target to reach the frame count where load balance pays off; the caller guards the
+     * CPU case by the amount of work. The factor can be overridden for experiments with the
+     * ALPAKA_TRANSFORM_FRAME_FACTOR compile-time macro.
      */
     template<typename T_DeviceKind>
-    consteval uint64_t transformFrameFactor()
+    constexpr uint64_t transformFrameFactor(uint32_t simdBytes)
     {
+        static_cast<void>(simdBytes);
 #if defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
         return static_cast<uint64_t>(ALPAKA_TRANSFORM_FRAME_FACTOR);
 #else
         if constexpr(
             std::is_same_v<T_DeviceKind, alpaka::deviceKind::Cpu>
             || std::is_same_v<T_DeviceKind, alpaka::deviceKind::NumaCpu>)
-            return 1u;
+            return simdBytes >= 64u ? 16u : 1u;
         else
             return 16u;
+#endif
+    }
+
+    /** Frame factor for a concrete problem.
+     *
+     * The AVX-512 CPU target only pays off once the problem is large enough to amortize the extra frames. On the
+     * measured Xeon hosts the factor stays one below 4096 elements and below sixteen elements per scheduling unit,
+     * where the extra frames add overhead instead of improving load balance. GPU-like devices always use their
+     * compile-time factor.
+     */
+    template<typename T_DeviceKind>
+    constexpr uint64_t transformFrameFactorForExtent(
+        uint32_t simdBytes,
+        uint64_t totalElements,
+        uint64_t multiProcessorCount)
+    {
+        static_cast<void>(totalElements);
+        static_cast<void>(multiProcessorCount);
+        uint64_t const factor = transformFrameFactor<T_DeviceKind>(simdBytes);
+#if defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
+        return factor;
+#else
+        constexpr bool isCpuKind = std::is_same_v<T_DeviceKind, alpaka::deviceKind::Cpu>
+                                   || std::is_same_v<T_DeviceKind, alpaka::deviceKind::NumaCpu>;
+        if constexpr(isCpuKind)
+        {
+            uint64_t const minElements = std::max<uint64_t>(4096u, saturatingMul(16u, multiProcessorCount));
+            if(factor > 1u && totalElements < minElements)
+                return 1u;
+        }
+        return factor;
 #endif
     }
 
@@ -350,7 +397,7 @@ namespace alpaka::onHost::internal
      * @param warpSizeIn device warp/subgroup size
      * @param multiProcessorCountIn device scheduling-unit count
      * @param maxThreadsPerBlockIn device thread-block limit
-     * @param frameFactor compile-time frame factor (one for CPU-like devices, sixteen for GPU-like devices)
+     * @param frameFactor frame factor for this problem (see transformFrameFactorForExtent())
      * @param availablePipelines backend pipeline count; the pipeline ladder is derived from it
      * @param tuning optional runtime overrides for experiments
      *
