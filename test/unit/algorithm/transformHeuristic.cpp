@@ -385,6 +385,26 @@ TEST_CASE("CPU instantiation budget excludes four-pipeline kernels", "[transform
     checkBudget.template operator()<1u, 2u>();
     checkBudget.template operator()<1u, 4u>();
     checkBudget.template operator()<1u, 8u>();
+
+    /* Tuning-forced path: a forcePipes above the CPU budget is clamped to the budget, so the selected
+     * candidate never exceeds the instantiation range. This is the case that would silently fire the
+     * dispatch ALPAKA_ASSERT if the clamp were removed. */
+    auto const checkForced = [&]<uint32_t T_width, uint32_t T_typeSize>()
+    {
+        INFO("forced width=" << T_width << " typeSize=" << T_typeSize);
+        auto const emitted = collectBytes(typename heuristic::MakeConcurrencyBytes<T_width, T_typeSize, 2u>::type{});
+        heuristic::TransformTuning tuning{};
+        tuning.forcePipes = 8u; // above the CPU budget of 2
+        auto const plan = planFor(Vec1u{65536u}, T_width, T_typeSize, 1u, 64u, 1024u, 16u, 4u, tuning);
+        auto const& candidate = plan.candidates[plan.selected];
+        CHECK(candidate.numPipelines <= 2u);
+        CHECK(std::find(emitted.begin(), emitted.end(), candidate.concurrencyBytes) != emitted.end());
+    };
+    checkForced.template operator()<16u, 4u>();
+    checkForced.template operator()<8u, 4u>();
+    checkForced.template operator()<4u, 4u>();
+    checkForced.template operator()<2u, 4u>();
+    checkForced.template operator()<1u, 4u>();
 }
 
 TEST_CASE("transform selection prefers the widest saturating configuration", "[transform][heuristic]")

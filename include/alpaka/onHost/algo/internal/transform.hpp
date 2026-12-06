@@ -195,6 +195,13 @@ namespace alpaka::onHost::internal
         TransformTuning tuning{};
 #if defined(ALPAKA_TRANSFORM_TUNING)
         tuning = readTransformTuning();
+        /* Clamp the forced pipeline count to the CPU instantiation budget so the dispatch byte is always
+         * instantiated. A forcePipes above the budget would select a candidate whose byte is not in the
+         * dispatch pack, firing the ALPAKA_ASSERT below with an unhelpful message. */
+        if(isCpuKind && tuning.forcePipes.has_value() && *tuning.forcePipes > instantiationPipelineCount)
+        {
+            tuning.forcePipes = instantiationPipelineCount;
+        }
 #endif
 
         auto plan = makeTransformPlan(
