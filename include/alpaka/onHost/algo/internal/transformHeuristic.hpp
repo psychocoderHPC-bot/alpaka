@@ -66,6 +66,9 @@ namespace alpaka::onHost::internal
      * would produce 88 candidates, still below 128, but this guard makes the invariant explicit. */
     static_assert(maxSimdWidthRungs(32u) * transformMaxPipelineRungs <= transformMaxCandidates);
 
+    /* The width ladder cap must also hold for the maximum supported SIMD width. */
+    static_assert(maxSimdWidthRungs(transformMaxPipelines) <= transformMaxWidthRungs);
+
     /** Clamp a backend pipeline count into the supported ladder range. */
     constexpr uint32_t clampTransformPipelines(uint32_t availablePipelines)
     {
