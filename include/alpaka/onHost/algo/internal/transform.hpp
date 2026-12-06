@@ -165,6 +165,11 @@ namespace alpaka::onHost::internal
         {
             preferredElementsPerThread = transformPreferredElementsPerThread(warpSize, numSm);
             minPreferredFrames = saturatingMul(2u, static_cast<uint64_t>(numSm));
+            /* Narrow-warp GPUs only profit from the higher element count once the grid is large: on the GH200,
+             * two elements per thread wins at n=65536 but loses at n=32768 while the grid still holds 1024
+             * frames. Wide-wave GPUs keep the two-frames-per-CU floor. */
+            if(warpSize < 64u)
+                minPreferredFrames = std::max<uint64_t>(minPreferredFrames, 1024u);
         }
 
         TransformTuning tuning{};

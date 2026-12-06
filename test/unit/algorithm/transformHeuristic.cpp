@@ -482,12 +482,16 @@ TEST_CASE("transform raises elements per thread only while frames stay wide", "[
     CHECK(miSmall.candidates[miSmall.selected].elementsPerThread == 1u);
 
     // GH200-like at n=65536: one element per thread is the saturation fallback, two is faster.
-    auto const ghPreferred = planFor(Vec1u{65536u}, 4u, 4u, 32u, 132u, 1024u, 16u, 2u, {}, 4u, 4u, 2u, 264u);
+    auto const ghPreferred = planFor(Vec1u{65536u}, 4u, 4u, 32u, 132u, 1024u, 16u, 2u, {}, 4u, 4u, 2u, 1024u);
     CHECK(ghPreferred.candidates[ghPreferred.selected].elementsPerThread == 2u);
-    CHECK(ghPreferred.candidates[ghPreferred.selected].totalFrames >= 264u);
+    CHECK(ghPreferred.candidates[ghPreferred.selected].totalFrames >= 1024u);
 
-    // GH200-like at n=16384: two elements per thread leave 256 frames, below 2*MP, so one element stays.
-    auto const ghSmall = planFor(Vec1u{16384u}, 4u, 4u, 32u, 132u, 1024u, 16u, 2u, {}, 4u, 4u, 2u, 264u);
+    // GH200-like at n=32768: two elements per thread leave 512 frames, below the narrow-warp floor of 1024.
+    auto const ghMedium = planFor(Vec1u{32768u}, 4u, 4u, 32u, 132u, 1024u, 16u, 2u, {}, 4u, 4u, 2u, 1024u);
+    CHECK(ghMedium.candidates[ghMedium.selected].elementsPerThread == 1u);
+
+    // GH200-like at n=16384: two elements per thread leave 256 frames, below the narrow-warp floor.
+    auto const ghSmall = planFor(Vec1u{16384u}, 4u, 4u, 32u, 132u, 1024u, 16u, 2u, {}, 4u, 4u, 2u, 1024u);
     CHECK(ghSmall.candidates[ghSmall.selected].elementsPerThread == 1u);
 
     // Radeon VII-like at n=4096: two elements per thread leave 32 frames, below 2*MP, so one element stays.
@@ -501,7 +505,7 @@ TEST_CASE("transform raises elements per thread only while frames stay wide", "[
     // The preference never lowers a wider selection: at n=262144 the old scan already picks four on GH200.
     auto const ghLargeDefault = planFor(Vec1u{262144u}, 4u, 4u, 32u, 132u, 1024u, 16u, 2u, {}, 4u, 4u);
     CHECK(ghLargeDefault.candidates[ghLargeDefault.selected].elementsPerThread == 4u);
-    auto const ghLargePreferred = planFor(Vec1u{262144u}, 4u, 4u, 32u, 132u, 1024u, 16u, 2u, {}, 4u, 4u, 2u, 264u);
+    auto const ghLargePreferred = planFor(Vec1u{262144u}, 4u, 4u, 32u, 132u, 1024u, 16u, 2u, {}, 4u, 4u, 2u, 1024u);
     CHECK(ghLargePreferred.candidates[ghLargePreferred.selected].elementsPerThread == 4u);
 }
 
