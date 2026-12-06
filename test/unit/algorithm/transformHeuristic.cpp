@@ -332,6 +332,21 @@ TEST_CASE("transform candidate enumeration covers width one and every dispatch b
     checkCoverage.template operator()<8u, 8u, 8u>();
 }
 
+TEST_CASE("CPU instantiation budget excludes four-pipeline kernels", "[transform][heuristic]")
+{
+    // CPU selection prefers the wider width and then the smaller pipeline count. With the one- and two-pipeline
+    // rungs always present, a four-pipeline candidate can never win, so CPU dispatch instantiates only the
+    // one- and two-pipeline byte budgets. This keeps the 3D transform codegen stable.
+    auto const bytes = collectBytes(heuristic::MakeConcurrencyBytes<16u, 4u, 2u>::type{});
+    CHECK(std::find(bytes.begin(), bytes.end(), 256u) == bytes.end());
+    CHECK(std::find(bytes.begin(), bytes.end(), 128u) != bytes.end());
+
+    auto const flat = planFor(Vec1u{16'777'216u}, 16u, 4u, 1u, 144u, 1024u, 64u, 4u);
+    CHECK(flat.candidates[flat.selected].numPipelines <= 2u);
+    auto const box = planFor(Vec3u{512u, 512u, 64u}, 16u, 4u, 1u, 144u, 1024u, 64u, 4u);
+    CHECK(box.candidates[box.selected].numPipelines <= 2u);
+}
+
 TEST_CASE("transform selection prefers the widest saturating configuration", "[transform][heuristic]")
 {
     // CUDA-like device: SIMD 4, two pipelines, 32-wide warp, 80 SMs, factor 8.

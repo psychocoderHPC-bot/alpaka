@@ -137,8 +137,19 @@ namespace alpaka::onHost::internal
             ALPAKA_ASSERT(dispatched);
         };
 
-        constexpr uint32_t pipelineCount
+        constexpr bool isCpuKind = std::is_same_v<std::decay_t<DeviceKindType>, alpaka::deviceKind::Cpu>
+                                   || std::is_same_v<std::decay_t<DeviceKindType>, alpaka::deviceKind::NumaCpu>;
+        constexpr uint32_t availablePipelineCount
             = clampTransformPipelines(alpaka::getNumPipelines(ApiType{}, DeviceKindType{}));
+        constexpr uint32_t pipelineCount = availablePipelineCount;
+        /* CPU selection prefers the wider SIMD width and then the smaller pipeline count for a saturating
+         * candidate. A four-pipeline candidate is therefore dominated by the two-pipeline candidate with the
+         * same width: it has more elements per thread and fewer frames. The extra byte budgets are unreachable
+         * but still instantiate the kernel. On the 3D CPU transform this extra instantiation cost 15-20% by
+         * changing the generated code of the selected kernel. Keep the full runtime ladder but only instantiate
+         * the one- and two-pipeline byte budgets for CPU-like devices. */
+        constexpr uint32_t instantiationPipelineCount
+            = isCpuKind ? std::min<uint32_t>(2u, availablePipelineCount) : availablePipelineCount;
 
         uint32_t const numSm = std::max<uint32_t>(1u, props.multiProcessorCount);
         uint32_t const warpSize = std::max<uint32_t>(1u, props.warpSize);
@@ -155,15 +166,13 @@ namespace alpaka::onHost::internal
             frameFactor);
         constexpr uint32_t maxSimdWidth = transformMaxSelectedSimdWidth<std::decay_t<DeviceKindType>>(fullSimdWidth);
 
-        constexpr bool isCpuDeviceKind = std::is_same_v<std::decay_t<DeviceKindType>, alpaka::deviceKind::Cpu>
-                                         || std::is_same_v<std::decay_t<DeviceKindType>, alpaka::deviceKind::NumaCpu>;
         constexpr bool isIntelGpuDeviceKind
             = std::is_same_v<std::decay_t<DeviceKindType>, alpaka::deviceKind::IntelGpu>;
         uint32_t preferredElementsPerThread = 0u;
         uint64_t minPreferredFrames = 0u;
         uint32_t fallbackPreferredElementsPerThread = 0u;
         uint64_t fallbackMinPreferredFrames = 0u;
-        if constexpr(!isCpuDeviceKind && !isIntelGpuDeviceKind)
+        if constexpr(!isCpuKind && !isIntelGpuDeviceKind)
         {
             preferredElementsPerThread = transformPreferredElementsPerThread(warpSize, numSm);
             minPreferredFrames = saturatingMul(2u, static_cast<uint64_t>(numSm));
@@ -231,8 +240,10 @@ namespace alpaka::onHost::internal
             });
 
         dispatch(
-            typename MakeConcurrencyBytes<fullSimdWidth, static_cast<uint32_t>(sizeof(DataType)), pipelineCount>::
-                type{},
+            typename MakeConcurrencyBytes<
+                fullSimdWidth,
+                static_cast<uint32_t>(sizeof(DataType)),
+                instantiationPipelineCount>::type{},
             frameSpec,
             c.concurrencyBytes);
     }
