@@ -289,6 +289,11 @@ namespace alpaka::onHost::internal
                                    || std::is_same_v<T_DeviceKind, alpaka::deviceKind::NumaCpu>;
         if constexpr(isCpuKind)
             return selectionFactor;
+        else if constexpr(std::is_same_v<T_DeviceKind, alpaka::deviceKind::IntelGpu>)
+            /* Intel GPUs reach their best block shape with many small blocks. A factor of four leaves the frame
+             * extent at the 512 cap; a factor of 32 shrinks it to a warp-sized block, which is 12% faster on the
+             * Arc A770 at n=65536 and unchanged at n=4096. */
+            return 32u;
         else
             return 4u;
 #endif
@@ -308,6 +313,35 @@ namespace alpaka::onHost::internal
             return 1u;
         else
             return fullSimdWidth;
+    }
+
+    /** Device-preferred elements per thread for GPU-like devices.
+     *
+     * Elements per thread should grow with the number of threads a device can hold in flight. Devices with more
+     * resident threads (multiProcessorCount * warpSize) need more work per thread to amortize indexing, but only
+     * while the grid stays wide enough. The reference point is one element per thread per 2048 resident threads;
+     * the result is rounded to the nearest power of two because the candidate ladder only contains powers of two.
+     * The value is clamped to at least two elements per thread for GPUs: every measured GPU loses throughput with
+     * one element per thread once the problem is large enough.
+     *
+     * Cross-device check at n=65536: MI250X (110 CUs, wave64) -> 4, Radeon VII (60 CUs, wave64) -> 2,
+     * GH200 (132 SMs, warp32) -> 2, H100 PCIe (114 SMs, warp32) -> 2, V100 (80 SMs, warp32) -> 2.
+     */
+    constexpr uint32_t transformPreferredElementsPerThread(uint64_t warpSize, uint64_t multiProcessorCount)
+    {
+        if(warpSize == 0u || multiProcessorCount == 0u)
+            return 1u;
+
+        uint64_t const residentThreads = saturatingMul(warpSize, multiProcessorCount);
+        uint64_t const referenceThreads = 2048u;
+        uint64_t const ratio = residentThreads / referenceThreads;
+        uint32_t result = static_cast<uint32_t>(largestPowerOfTwo(ratio));
+
+        /* Round up when the ratio is closer to the next power of two (threshold sqrt(2) in log space, here 3/2). */
+        if(result < ratio && residentThreads > (static_cast<uint64_t>(result) * 3u * referenceThreads) / 2u)
+            result *= 2u;
+
+        return std::max<uint32_t>(2u, result);
     }
 
     /** Runtime tuning knobs for the candidate scan.
@@ -490,6 +524,40 @@ namespace alpaka::onHost::internal
         return best;
     }
 
+    /** Raise the selected elements per thread towards a device-preferred value.
+     *
+     * The override only ever increases the elements per thread; it never replaces a wider selection that the
+     * saturation rule already made. It is only applied when the candidate still leaves at least @p minFrames
+     * frames, so a small problem keeps the parallel fallback instead of collapsing into a few wide frames.
+     *
+     * @return the preferred candidate index or std::nullopt when the current selection stays.
+     */
+    template<typename T_ExtentVec>
+    inline std::optional<std::size_t> selectPreferredTransformCandidate(
+        std::span<TransformCandidate<T_ExtentVec> const> candidates,
+        std::size_t current,
+        uint32_t preferredElementsPerThread,
+        uint64_t minFrames)
+    {
+        if(candidates.empty() || current >= candidates.size() || preferredElementsPerThread == 0u)
+            return std::nullopt;
+
+        std::optional<std::size_t> best;
+        for(std::size_t i = 0u; i < candidates.size(); ++i)
+        {
+            auto const& candidate = candidates[i];
+            if(candidate.elementsPerThread > preferredElementsPerThread)
+                continue;
+            if(candidate.elementsPerThread <= candidates[current].elementsPerThread)
+                continue;
+            if(candidate.totalFrames < minFrames)
+                continue;
+            if(!best.has_value() || candidate.elementsPerThread > candidates[*best].elementsPerThread)
+                best = i;
+        }
+        return best;
+    }
+
     /** Enumerate every width/pipeline candidate for a problem and select one.
      *
      * @param extentMd problem extents
@@ -503,6 +571,8 @@ namespace alpaka::onHost::internal
      * @param tuning optional runtime overrides for experiments
      * @param scheduleFrameFactor frame factor for the final schedule; zero keeps the selection factor
      * @param maxSimdWidth largest width the scan may select; zero keeps the full width ladder
+     * @param preferredElementsPerThread device-preferred elements per thread; zero disables the override
+     * @param minPreferredFrames minimum frames the preferred candidate must keep; zero disables the override
      *
      * The factor-scaled target is passed directly to computeSimdFrameSchedule(), which rounds it down to a power of
      * two internally. Selection compares against that same effective target, so a non power-of-two scheduling-unit
@@ -520,7 +590,9 @@ namespace alpaka::onHost::internal
         uint32_t availablePipelines,
         TransformTuning const& tuning = {},
         uint64_t scheduleFrameFactor = 0u,
-        uint32_t maxSimdWidth = 0u)
+        uint32_t maxSimdWidth = 0u,
+        uint32_t preferredElementsPerThread = 0u,
+        uint64_t minPreferredFrames = 0u)
     {
         TransformPlan<T_ExtentVec> plan;
 
@@ -595,6 +667,17 @@ namespace alpaka::onHost::internal
         }
 
         plan.selected = selectTransformCandidate(plan.candidatesView(), tuning);
+
+        bool const tuningForcesCandidate = tuning.forceWidth.has_value() || tuning.forcePipes.has_value();
+        if(!tuningForcesCandidate)
+        {
+            if(auto const preferred = selectPreferredTransformCandidate(
+                   plan.candidatesView(),
+                   plan.selected,
+                   preferredElementsPerThread,
+                   minPreferredFrames))
+                plan.selected = *preferred;
+        }
 
         /* Only the selected candidate needs its frame schedule. Recompute it once instead of storing a schedule in
          * every candidate. */

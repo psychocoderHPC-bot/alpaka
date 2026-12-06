@@ -32,7 +32,11 @@ namespace
         uint32_t maxThreadsPerBlock,
         uint64_t frameFactor,
         uint32_t availablePipelines,
-        heuristic::TransformTuning const& tuning = {})
+        heuristic::TransformTuning const& tuning = {},
+        uint64_t scheduleFrameFactor = 0u,
+        uint32_t maxSimdWidth = 0u,
+        uint32_t preferredElementsPerThread = 0u,
+        uint64_t minPreferredFrames = 0u)
     {
         return heuristic::makeTransformPlan(
             extentMd,
@@ -43,7 +47,11 @@ namespace
             maxThreadsPerBlock,
             frameFactor,
             availablePipelines,
-            tuning);
+            tuning,
+            scheduleFrameFactor,
+            maxSimdWidth,
+            preferredElementsPerThread,
+            minPreferredFrames);
     }
 
     template<uint32_t... T_bytes>
@@ -443,4 +451,66 @@ TEST_CASE("transform selection is deterministic", "[transform][heuristic]")
             heuristic::selectTransformCandidate(plan.candidatesView())
             == heuristic::selectTransformCandidate(plan.candidatesView()));
     }
+}
+
+TEST_CASE("transform preferred elements per thread follows device concurrency", "[transform][heuristic]")
+{
+    // MI250X: 110 CUs x wave64. Radeon VII: 60 CUs x wave64.
+    CHECK(heuristic::transformPreferredElementsPerThread(64u, 110u) == 4u);
+    CHECK(heuristic::transformPreferredElementsPerThread(64u, 60u) == 2u);
+    // GH200: 132 SMs x warp32. H100 PCIe: 114 SMs x warp32. V100: 80 SMs x warp32.
+    CHECK(heuristic::transformPreferredElementsPerThread(32u, 132u) == 2u);
+    CHECK(heuristic::transformPreferredElementsPerThread(32u, 114u) == 2u);
+    CHECK(heuristic::transformPreferredElementsPerThread(32u, 80u) == 2u);
+    CHECK(heuristic::transformPreferredElementsPerThread(32u, 68u) == 2u);
+    CHECK(heuristic::transformPreferredElementsPerThread(0u, 0u) == 1u);
+}
+
+TEST_CASE("transform raises elements per thread only while frames stay wide", "[transform][heuristic]")
+{
+    // MI250X-like device at n=65536: the old scan falls back to elements per thread one, the device preference
+    // raises it to four because 256 frames stay above 2*MP.
+    auto const miDefault = planFor(Vec1u{65536u}, 4u, 4u, 64u, 110u, 1024u, 16u, 2u, {}, 4u, 4u);
+    CHECK(miDefault.candidates[miDefault.selected].elementsPerThread == 1u);
+
+    auto const miPreferred = planFor(Vec1u{65536u}, 4u, 4u, 64u, 110u, 1024u, 16u, 2u, {}, 4u, 4u, 4u, 220u);
+    CHECK(miPreferred.candidates[miPreferred.selected].elementsPerThread == 4u);
+    CHECK(miPreferred.candidates[miPreferred.selected].totalFrames >= 220u);
+
+    // MI250X-like at n=16384: four elements per thread would leave only 64 frames, so the fallback stays.
+    auto const miSmall = planFor(Vec1u{16384u}, 4u, 4u, 64u, 110u, 1024u, 16u, 2u, {}, 4u, 4u, 4u, 220u);
+    CHECK(miSmall.candidates[miSmall.selected].elementsPerThread == 1u);
+
+    // GH200-like at n=65536: one element per thread is the saturation fallback, two is faster.
+    auto const ghPreferred = planFor(Vec1u{65536u}, 4u, 4u, 32u, 132u, 1024u, 16u, 2u, {}, 4u, 4u, 2u, 264u);
+    CHECK(ghPreferred.candidates[ghPreferred.selected].elementsPerThread == 2u);
+    CHECK(ghPreferred.candidates[ghPreferred.selected].totalFrames >= 264u);
+
+    // GH200-like at n=16384: two elements per thread leave 256 frames, below 2*MP, so one element stays.
+    auto const ghSmall = planFor(Vec1u{16384u}, 4u, 4u, 32u, 132u, 1024u, 16u, 2u, {}, 4u, 4u, 2u, 264u);
+    CHECK(ghSmall.candidates[ghSmall.selected].elementsPerThread == 1u);
+
+    // Radeon VII-like at n=4096: two elements per thread leave 32 frames, below 2*MP, so one element stays.
+    auto const radeonSmall = planFor(Vec1u{4096u}, 4u, 4u, 64u, 60u, 1024u, 16u, 2u, {}, 4u, 4u, 2u, 120u);
+    CHECK(radeonSmall.candidates[radeonSmall.selected].elementsPerThread == 1u);
+
+    // Radeon VII-like at n=16384: two elements per thread leave 128 frames, above 2*MP, so it is selected.
+    auto const radeonMedium = planFor(Vec1u{16384u}, 4u, 4u, 64u, 60u, 1024u, 16u, 2u, {}, 4u, 4u, 2u, 120u);
+    CHECK(radeonMedium.candidates[radeonMedium.selected].elementsPerThread == 2u);
+
+    // The preference never lowers a wider selection: at n=262144 the old scan already picks four on GH200.
+    auto const ghLargeDefault = planFor(Vec1u{262144u}, 4u, 4u, 32u, 132u, 1024u, 16u, 2u, {}, 4u, 4u);
+    CHECK(ghLargeDefault.candidates[ghLargeDefault.selected].elementsPerThread == 4u);
+    auto const ghLargePreferred = planFor(Vec1u{262144u}, 4u, 4u, 32u, 132u, 1024u, 16u, 2u, {}, 4u, 4u, 2u, 264u);
+    CHECK(ghLargePreferred.candidates[ghLargePreferred.selected].elementsPerThread == 4u);
+}
+
+TEST_CASE("transform Intel GPU schedule factor uses small blocks", "[transform][heuristic]")
+{
+#if !defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
+    STATIC_REQUIRE(
+        heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 65536u, 32u, 16u) == 32u);
+    STATIC_REQUIRE(
+        heuristic::transformScheduleFrameFactorForExtent<deviceKind::NvidiaGpu>(16u, 65536u, 80u, 16u) == 4u);
+#endif
 }

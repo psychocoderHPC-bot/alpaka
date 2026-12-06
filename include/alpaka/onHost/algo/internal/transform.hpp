@@ -155,6 +155,18 @@ namespace alpaka::onHost::internal
             frameFactor);
         constexpr uint32_t maxSimdWidth = transformMaxSelectedSimdWidth<std::decay_t<DeviceKindType>>(fullSimdWidth);
 
+        constexpr bool isCpuDeviceKind = std::is_same_v<std::decay_t<DeviceKindType>, alpaka::deviceKind::Cpu>
+                                         || std::is_same_v<std::decay_t<DeviceKindType>, alpaka::deviceKind::NumaCpu>;
+        constexpr bool isIntelGpuDeviceKind
+            = std::is_same_v<std::decay_t<DeviceKindType>, alpaka::deviceKind::IntelGpu>;
+        uint32_t preferredElementsPerThread = 0u;
+        uint64_t minPreferredFrames = 0u;
+        if constexpr(!isCpuDeviceKind && !isIntelGpuDeviceKind)
+        {
+            preferredElementsPerThread = transformPreferredElementsPerThread(warpSize, numSm);
+            minPreferredFrames = saturatingMul(2u, static_cast<uint64_t>(numSm));
+        }
+
         TransformTuning tuning{};
 #if defined(ALPAKA_TRANSFORM_TUNING)
         tuning = readTransformTuning();
@@ -171,7 +183,9 @@ namespace alpaka::onHost::internal
             pipelineCount,
             tuning,
             scheduleFrameFactor,
-            maxSimdWidth);
+            maxSimdWidth,
+            preferredElementsPerThread,
+            minPreferredFrames);
 
         constexpr uint32_t dim = ExtentVecType::dim();
         clampFrameExtentsToDeviceLimits(
