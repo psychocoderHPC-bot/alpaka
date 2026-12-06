@@ -700,6 +700,10 @@ namespace alpaka::onHost::internal
                 if(duplicate)
                     continue;
 
+                ALPAKA_ASSERT(plan.numCandidates < transformMaxCandidates);
+                if(plan.numCandidates >= transformMaxCandidates)
+                    break;
+
                 auto const schedule = computeSimdFrameSchedule(
                     extentMd,
                     static_cast<uint64_t>(elementsPerThread),
@@ -707,10 +711,6 @@ namespace alpaka::onHost::internal
                     plan.targetFrames,
                     maxThreadsPerBlock);
                 uint64_t const totalFrames = totalFrameCount(schedule.numFrames);
-
-                ALPAKA_ASSERT(plan.numCandidates < transformMaxCandidates);
-                if(plan.numCandidates >= transformMaxCandidates)
-                    break;
                 plan.candidates[plan.numCandidates++] = TransformCandidate<T_ExtentVec>{
                     width,
                     numPipelines,
@@ -719,7 +719,7 @@ namespace alpaka::onHost::internal
                     totalFrames,
                     totalFrames >= plan.saturationTarget};
             }
-            if(width == 1u)
+            if(width == 1u || plan.numCandidates >= transformMaxCandidates)
                 break;
         }
 
