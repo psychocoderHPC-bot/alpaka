@@ -158,11 +158,9 @@ namespace alpaka::onHost::internal
             fullSimdWidth * static_cast<uint32_t>(sizeof(DataType)),
             totalElementCount(extentMd),
             static_cast<uint64_t>(numSm));
-        uint64_t const scheduleFrameFactor = transformScheduleFrameFactorForExtent<std::decay_t<DeviceKindType>>(
-            fullSimdWidth * static_cast<uint32_t>(sizeof(DataType)),
-            totalElementCount(extentMd),
-            static_cast<uint64_t>(numSm),
-            frameFactor);
+        uint64_t const totalElements = totalElementCount(extentMd);
+        uint64_t const scheduleFrameFactor
+            = transformScheduleFrameFactorForExtent<std::decay_t<DeviceKindType>>(totalElements, frameFactor);
         constexpr uint32_t maxSimdWidth = transformMaxSelectedSimdWidth<std::decay_t<DeviceKindType>>(fullSimdWidth);
 
         constexpr bool isIntelGpuDeviceKind

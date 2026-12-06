@@ -182,10 +182,9 @@ TEST_CASE("transform pipeline clamp keeps the ladder range", "[transform][heuris
 TEST_CASE("transform schedule frame factor decouples the GPU block shape", "[transform][heuristic]")
 {
 #if !defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
-    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::Cpu>(32u, 8192u, 28u, 1u) == 1u);
-    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::Cpu>(64u, 65536u, 28u, 16u) == 16u);
-    STATIC_REQUIRE(
-        heuristic::transformScheduleFrameFactorForExtent<deviceKind::NvidiaGpu>(16u, 65536u, 80u, 16u) == 4u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::Cpu>(8192u, 1u) == 1u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::Cpu>(65536u, 16u) == 16u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::NvidiaGpu>(65536u, 16u) == 4u);
 #endif
     // E=2 is selected with the 16x target, but the frame schedule uses the separate 4x target.
     auto const plan = heuristic::makeTransformPlan(
@@ -670,23 +669,15 @@ TEST_CASE("transform Intel GPU schedule factor uses small blocks", "[transform][
 {
 #if !defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
     // The Intel schedule factor doubles per doubling of the work above 8192 elements, capped at 32.
-    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 1024u, 32u, 16u) == 4u);
-    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 8192u, 32u, 16u) == 4u);
-    STATIC_REQUIRE(
-        heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 12288u, 32u, 16u) == 4u);
-    STATIC_REQUIRE(
-        heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 16384u, 32u, 16u) == 8u);
-    STATIC_REQUIRE(
-        heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 24576u, 32u, 16u) == 8u);
-    STATIC_REQUIRE(
-        heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 32768u, 32u, 16u) == 16u);
-    STATIC_REQUIRE(
-        heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 49152u, 32u, 16u) == 16u);
-    STATIC_REQUIRE(
-        heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 65536u, 32u, 16u) == 32u);
-    STATIC_REQUIRE(
-        heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 262144u, 32u, 16u) == 32u);
-    STATIC_REQUIRE(
-        heuristic::transformScheduleFrameFactorForExtent<deviceKind::NvidiaGpu>(16u, 65536u, 80u, 16u) == 4u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(1024u, 16u) == 4u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(8192u, 16u) == 4u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(12288u, 16u) == 4u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(16384u, 16u) == 8u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(24576u, 16u) == 8u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32768u, 16u) == 16u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(49152u, 16u) == 16u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(65536u, 16u) == 32u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(262144u, 16u) == 32u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::NvidiaGpu>(65536u, 16u) == 4u);
 #endif
 }

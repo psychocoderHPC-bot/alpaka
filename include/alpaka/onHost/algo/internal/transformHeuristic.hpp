@@ -306,15 +306,9 @@ namespace alpaka::onHost::internal
      * devices keep the selection factor, which already produced the best load balance.
      */
     template<typename T_DeviceKind>
-    constexpr uint64_t transformScheduleFrameFactorForExtent(
-        uint32_t simdBytes,
-        uint64_t totalElements,
-        uint64_t multiProcessorCount,
-        uint64_t selectionFactor)
+    constexpr uint64_t transformScheduleFrameFactorForExtent(uint64_t totalElements, uint64_t selectionFactor)
     {
-        static_cast<void>(simdBytes);
         static_cast<void>(totalElements);
-        static_cast<void>(multiProcessorCount);
 #if defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
         return selectionFactor;
 #else
