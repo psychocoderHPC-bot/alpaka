@@ -266,6 +266,34 @@ namespace alpaka::onHost::internal
 #endif
     }
 
+    /** Frame factor for the final frame schedule.
+     *
+     * Candidate selection and block shape are separate decisions. GPU-like devices select the narrow candidate
+     * (many independent frames) but then use a larger frame extent and fewer blocks for memory throughput. CPU-like
+     * devices keep the selection factor, which already produced the best load balance.
+     */
+    template<typename T_DeviceKind>
+    constexpr uint64_t transformScheduleFrameFactorForExtent(
+        uint32_t simdBytes,
+        uint64_t totalElements,
+        uint64_t multiProcessorCount,
+        uint64_t selectionFactor)
+    {
+        static_cast<void>(simdBytes);
+        static_cast<void>(totalElements);
+        static_cast<void>(multiProcessorCount);
+#if defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
+        return selectionFactor;
+#else
+        constexpr bool isCpuKind = std::is_same_v<T_DeviceKind, alpaka::deviceKind::Cpu>
+                                   || std::is_same_v<T_DeviceKind, alpaka::deviceKind::NumaCpu>;
+        if constexpr(isCpuKind)
+            return selectionFactor;
+        else
+            return 4u;
+#endif
+    }
+
     /** Runtime tuning knobs for the candidate scan.
      *
      * The defaults are empty and leave production behaviour unchanged. They are only populated from the environment
@@ -276,6 +304,7 @@ namespace alpaka::onHost::internal
         std::optional<uint32_t> forceWidth;
         std::optional<uint32_t> forcePipes;
         std::optional<uint64_t> frameFactor;
+        std::optional<uint64_t> scheduleFactor;
     };
 
 #if defined(ALPAKA_TRANSFORM_TUNING)
@@ -301,6 +330,8 @@ namespace alpaka::onHost::internal
             tuning.forcePipes = static_cast<uint32_t>(*value);
         if(auto const value = transformEnvUint64("ALPAKA_TRANSFORM_FRAME_FACTOR"))
             tuning.frameFactor = *value;
+        if(auto const value = transformEnvUint64("ALPAKA_TRANSFORM_SCHEDULE_FACTOR"))
+            tuning.scheduleFactor = *value;
         return tuning;
     }
 #endif
@@ -325,6 +356,7 @@ namespace alpaka::onHost::internal
         std::size_t numCandidates{};
         std::size_t selected{};
         uint64_t targetFrames{};
+        uint64_t scheduleTargetFrames{};
         uint64_t saturationTarget{};
         T_ExtentVec frameExtents = T_ExtentVec::fill(0);
         T_ExtentVec numFrames = T_ExtentVec::fill(0);
@@ -414,9 +446,10 @@ namespace alpaka::onHost::internal
      * @param warpSizeIn device warp/subgroup size
      * @param multiProcessorCountIn device scheduling-unit count
      * @param maxThreadsPerBlockIn device thread-block limit
-     * @param frameFactor frame factor for this problem (see transformFrameFactorForExtent())
+     * @param frameFactor selection frame factor (see transformFrameFactorForExtent())
      * @param availablePipelines backend pipeline count; the pipeline ladder is derived from it
      * @param tuning optional runtime overrides for experiments
+     * @param scheduleFrameFactor frame factor for the final schedule; zero keeps the selection factor
      *
      * The factor-scaled target is passed directly to computeSimdFrameSchedule(), which rounds it down to a power of
      * two internally. Selection compares against that same effective target, so a non power-of-two scheduling-unit
@@ -432,7 +465,8 @@ namespace alpaka::onHost::internal
         uint32_t maxThreadsPerBlockIn,
         uint64_t frameFactor,
         uint32_t availablePipelines,
-        TransformTuning const& tuning = {})
+        TransformTuning const& tuning = {},
+        uint64_t scheduleFrameFactor = 0u)
     {
         TransformPlan<T_ExtentVec> plan;
 
@@ -442,6 +476,17 @@ namespace alpaka::onHost::internal
         uint64_t const multiProcessorCount = static_cast<uint64_t>(std::max<uint32_t>(1u, multiProcessorCountIn));
         plan.targetFrames = saturatingMul(factor, multiProcessorCount);
         plan.saturationTarget = std::max<uint64_t>(1u, largestPowerOfTwo(plan.targetFrames));
+
+        /* The selection target above chooses elementsPerThread. The frame schedule below uses a separate target so
+         * the block shape can favour memory throughput. Tuning frameFactor overrides both for experiments. */
+        uint64_t scheduleFactor = scheduleFrameFactor;
+        if(tuning.frameFactor.has_value())
+            scheduleFactor = *tuning.frameFactor;
+        if(tuning.scheduleFactor.has_value())
+            scheduleFactor = *tuning.scheduleFactor;
+        if(scheduleFactor == 0u)
+            scheduleFactor = factor;
+        plan.scheduleTargetFrames = saturatingMul(scheduleFactor, multiProcessorCount);
 
         auto const ladder = makeTransformPipeLadder(clampTransformPipelines(availablePipelines));
         uint32_t const widthStart = std::max<uint32_t>(1u, fullSimdWidth);
@@ -453,10 +498,27 @@ namespace alpaka::onHost::internal
             for(uint32_t p = 0u; p < ladder.size; ++p)
             {
                 uint32_t const numPipelines = ladder.values[p];
-                uint64_t const elementsPerThread = static_cast<uint64_t>(width) * numPipelines;
+                uint32_t const elementsPerThread = static_cast<uint32_t>(static_cast<uint64_t>(width) * numPipelines);
+
+                /* The frame schedule and the concurrency byte budget only depend on elementsPerThread, so
+                 * width/pipeline pairs with the same product are identical kernels. Widths are visited in
+                 * descending order and pipelines in ascending order, so the first occurrence is already the
+                 * preferred wider-width/low-pipeline representative. */
+                bool duplicate = false;
+                for(std::size_t i = 0u; i < plan.numCandidates; ++i)
+                {
+                    if(plan.candidates[i].elementsPerThread == elementsPerThread)
+                    {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if(duplicate)
+                    continue;
+
                 auto const schedule = computeSimdFrameSchedule(
                     extentMd,
-                    elementsPerThread,
+                    static_cast<uint64_t>(elementsPerThread),
                     warpSize,
                     plan.targetFrames,
                     maxThreadsPerBlock);
@@ -468,8 +530,8 @@ namespace alpaka::onHost::internal
                 plan.candidates[plan.numCandidates++] = TransformCandidate<T_ExtentVec>{
                     width,
                     numPipelines,
-                    static_cast<uint32_t>(elementsPerThread),
-                    static_cast<uint32_t>(static_cast<uint64_t>(width) * typeSize * numPipelines),
+                    elementsPerThread,
+                    static_cast<uint32_t>(static_cast<uint64_t>(elementsPerThread) * typeSize),
                     totalFrames,
                     totalFrames >= plan.saturationTarget};
             }
@@ -486,7 +548,7 @@ namespace alpaka::onHost::internal
             extentMd,
             selectedCandidate.elementsPerThread,
             warpSize,
-            plan.targetFrames,
+            plan.scheduleTargetFrames,
             maxThreadsPerBlock);
         plan.frameExtents = selectedSchedule.frameExtents;
         plan.numFrames = selectedSchedule.numFrames;

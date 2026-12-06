@@ -122,6 +122,40 @@ TEST_CASE("transform pipeline clamp keeps the ladder range", "[transform][heuris
     CHECK(heuristic::transformMaxPipelines == 64u);
 }
 
+TEST_CASE("transform schedule frame factor decouples the GPU block shape", "[transform][heuristic]")
+{
+#if !defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::Cpu>(32u, 8192u, 28u, 1u) == 1u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::Cpu>(64u, 65536u, 28u, 16u) == 16u);
+    STATIC_REQUIRE(
+        heuristic::transformScheduleFrameFactorForExtent<deviceKind::NvidiaGpu>(16u, 65536u, 80u, 16u) == 4u);
+#endif
+    // E=2 is selected with the 16x target, but the frame schedule uses the separate 4x target.
+    auto const plan = heuristic::makeTransformPlan(
+        Vec1u{65536u},
+        4u,
+        4u,
+        32u,
+        80u,
+        1024u,
+        16u,
+        2u,
+        heuristic::TransformTuning{},
+        4u);
+    auto const& candidate = plan.candidates[plan.selected];
+    CHECK(candidate.elementsPerThread == 2u);
+    CHECK(plan.scheduleTargetFrames == 4u * 80u);
+
+    auto const expected = heuristic::computeSimdFrameSchedule(
+        Vec1u{65536u},
+        candidate.elementsPerThread,
+        32u,
+        plan.scheduleTargetFrames,
+        1024u);
+    CHECK(plan.frameExtents == expected.frameExtents);
+    CHECK(plan.numFrames == expected.numFrames);
+}
+
 TEST_CASE("transform saturation arithmetic does not wrap", "[transform][heuristic]")
 {
     constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
@@ -148,25 +182,38 @@ TEST_CASE("transform candidate enumeration covers width one and every dispatch b
         auto const ladder = heuristic::makeTransformPipeLadder(T_pipelines);
         auto const plan = planFor(Vec1u{262144u}, T_width, T_typeSize, 32u, 80u, 1024u, 8u, T_pipelines);
 
-        uint32_t widthCount = 0u;
+        // Equal width*pipeline products are identical kernels and are enumerated once.
+        std::vector<uint32_t> expectedElements;
         for(uint32_t width = T_width;; width /= 2u)
         {
-            ++widthCount;
+            for(uint32_t pi = 0u; pi < ladder.size; ++pi)
+            {
+                uint32_t const elementsPerThread = width * ladder.values[pi];
+                if(std::find(expectedElements.begin(), expectedElements.end(), elementsPerThread)
+                   == expectedElements.end())
+                    expectedElements.push_back(elementsPerThread);
+            }
             if(width == 1u)
                 break;
         }
-        CHECK(plan.numCandidates == static_cast<std::size_t>(widthCount) * ladder.size);
+        CHECK(plan.numCandidates == expectedElements.size());
 
+        std::vector<uint32_t> seenElements;
         bool hasWidthOne = false;
         for(auto const& candidate : plan.candidatesView())
         {
             CHECK(candidate.elementsPerThread == candidate.simdWidth * candidate.numPipelines);
-            CHECK(candidate.concurrencyBytes == candidate.simdWidth * T_typeSize * candidate.numPipelines);
+            CHECK(candidate.concurrencyBytes == candidate.elementsPerThread * T_typeSize);
             CHECK(std::find(emitted.begin(), emitted.end(), candidate.concurrencyBytes) != emitted.end());
+            CHECK(
+                std::find(seenElements.begin(), seenElements.end(), candidate.elementsPerThread)
+                == seenElements.end());
+            seenElements.push_back(candidate.elementsPerThread);
             if(candidate.simdWidth == 1u)
                 hasWidthOne = true;
         }
         CHECK(hasWidthOne);
+        CHECK(seenElements.size() == expectedElements.size());
     };
 
     checkCoverage.template operator()<8u, 4u, 4u>();

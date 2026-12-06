@@ -148,6 +148,11 @@ namespace alpaka::onHost::internal
             fullSimdWidth * static_cast<uint32_t>(sizeof(DataType)),
             totalElementCount(extentMd),
             static_cast<uint64_t>(numSm));
+        uint64_t const scheduleFrameFactor = transformScheduleFrameFactorForExtent<std::decay_t<DeviceKindType>>(
+            fullSimdWidth * static_cast<uint32_t>(sizeof(DataType)),
+            totalElementCount(extentMd),
+            static_cast<uint64_t>(numSm),
+            frameFactor);
 
         TransformTuning tuning{};
 #if defined(ALPAKA_TRANSFORM_TUNING)
@@ -163,7 +168,8 @@ namespace alpaka::onHost::internal
             maxThreadsPerBlock,
             frameFactor,
             pipelineCount,
-            tuning);
+            tuning,
+            scheduleFrameFactor);
 
         auto const& c = plan.candidates[plan.selected];
         auto const frameSpec = onHost::FrameSpec{plan.numFrames, plan.frameExtents, exec};
