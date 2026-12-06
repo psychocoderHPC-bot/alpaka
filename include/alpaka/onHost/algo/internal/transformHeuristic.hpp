@@ -239,8 +239,11 @@ namespace alpaka::onHost::internal
      *
      * AVX2-sized CPU vectors keep one frame per scheduling unit at every size. AVX-512-sized CPU vectors start at
      * one frame for small problems and then scale with the work per core: one doubling per doubling of
-     * `totalElements / (8 * MP)`, clamped to four and 32. On the 28-core Xeon W-2175 this picks 8 at n=2048, 16 at
-     * n=4096, and 32 from n=8192; on the 48-core Gold 6136 it picks 4, 8, and 16 at the same sizes.
+     * `totalElements / (8 * MP)`, clamped to four. The upper clamp is 32 below 32768 elements and 64 from 32768.
+     * On the 28-core Xeon W-2175 this picks 8 at n=2048, 16 at n=4096, 32 from n=8192, and 64 from n=32768; on
+     * the 48-core Gold 6136 it picks 4, 8, 16, and 64 at n=2048/4096/8192/32768. The higher large-grid cap lifts
+     * the Xeon W-2175 by 3.6% at n=32768 and 4.7% at n=65536; the Gold 6136 is neutral at both sizes. Below 32768
+     * elements the cap of 32 is required: factor 64 regressed the Gold 6136 by 38% at n=16384.
      *
      * Narrow 16-byte CPU vectors use a steeper extent ramp: one doubling per 256 elements, starting at eight. The
      * cap is 32 below 32 scheduling units and 64 at 32 or more, because a low-core CPU saturates its frame
@@ -270,7 +273,8 @@ namespace alpaka::onHost::internal
                 uint64_t const workPerCore
                     = totalElements / std::max<uint64_t>(1u, saturatingMul(8u, multiProcessorCount));
                 uint64_t const scaled = largestPowerOfTwo(std::max<uint64_t>(1u, workPerCore));
-                return std::clamp<uint64_t>(scaled, 4u, 32u);
+                uint64_t const maxFactor = totalElements >= 32768u ? 64u : 32u;
+                return std::clamp<uint64_t>(scaled, 4u, maxFactor);
             }
             uint64_t const scaled = largestPowerOfTwo(std::max<uint64_t>(1u, totalElements / 256u));
             uint64_t const maxFactor = multiProcessorCount >= 32u ? 64u : 32u;
