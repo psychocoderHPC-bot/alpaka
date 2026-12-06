@@ -346,19 +346,22 @@ TEST_CASE("CPU instantiation budget excludes four-pipeline kernels", "[transform
         INFO("width=" << T_width << " typeSize=" << T_typeSize);
         auto const emitted = collectBytes(typename heuristic::MakeConcurrencyBytes<T_width, T_typeSize, 2u>::type{});
         bool ok = true;
-        auto const checkPlan = [&](auto const& extent, uint64_t factor)
+        auto const checkPlan = [&](auto const& extent, uint64_t factor, uint32_t availablePipelines)
         {
-            auto const plan = planFor(extent, T_width, T_typeSize, 1u, 64u, 1024u, factor, 4u);
+            auto const plan = planFor(extent, T_width, T_typeSize, 1u, 64u, 1024u, factor, availablePipelines);
             auto const& candidate = plan.candidates[plan.selected];
             ok = ok && candidate.numPipelines <= 2u
                  && std::find(emitted.begin(), emitted.end(), candidate.concurrencyBytes) != emitted.end();
         };
-        for(uint64_t factor : {1ull, 4ull, 16ull, 64ull})
+        for(uint32_t availablePipelines : {3u, 4u, 5u})
         {
-            checkPlan(Vec1u{2048u}, factor);
-            checkPlan(Vec1u{65536u}, factor);
-            checkPlan(Vec3u{512u, 512u, 64u}, factor);
-            checkPlan(Vec3u{2u, 2u, 64u}, factor);
+            for(uint64_t factor : {1ull, 4ull, 16ull, 64ull})
+            {
+                checkPlan(Vec1u{2048u}, factor, availablePipelines);
+                checkPlan(Vec1u{65536u}, factor, availablePipelines);
+                checkPlan(Vec3u{512u, 512u, 64u}, factor, availablePipelines);
+                checkPlan(Vec3u{2u, 2u, 64u}, factor, availablePipelines);
+            }
         }
         CHECK(ok);
     };
