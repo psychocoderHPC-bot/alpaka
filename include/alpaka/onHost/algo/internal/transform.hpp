@@ -160,7 +160,7 @@ namespace alpaka::onHost::internal
         tuning = readTransformTuning();
 #endif
 
-        auto const plan = makeTransformPlan(
+        auto plan = makeTransformPlan(
             extentMd,
             fullSimdWidth,
             static_cast<uint32_t>(sizeof(DataType)),
@@ -172,6 +172,12 @@ namespace alpaka::onHost::internal
             tuning,
             scheduleFrameFactor,
             maxSimdWidth);
+
+        constexpr uint32_t dim = ExtentVecType::dim();
+        clampFrameExtentsToDeviceLimits(
+            plan,
+            props.template getMaxThreadsPerBlock<dim>(),
+            props.template getMaxBlocksPerGrid<dim>());
 
         auto const& c = plan.candidates[plan.selected];
         auto const frameSpec = onHost::FrameSpec{plan.numFrames, plan.frameExtents, exec};

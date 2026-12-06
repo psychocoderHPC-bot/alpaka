@@ -159,6 +159,23 @@ TEST_CASE("transform schedule frame factor decouples the GPU block shape", "[tra
     CHECK(plan.numFrames == expected.numFrames);
 }
 
+TEST_CASE("transform clamps frame extents to per-dimension device limits", "[transform][heuristic]")
+{
+    using V3 = Vec<uint32_t, 3>;
+    heuristic::TransformPlan<V3> plan{};
+    plan.frameExtents = V3{256u, 1u, 1u};
+    plan.numFrames = V3{1u, 1u, 1u};
+    heuristic::clampFrameExtentsToDeviceLimits(plan, V3{64u, 1024u, 1024u}, V3{65535u, 65535u, 2'147'483'647u});
+    CHECK(plan.frameExtents == V3{64u, 1u, 1u});
+    CHECK(plan.numFrames == V3{4u, 1u, 1u});
+
+    plan.frameExtents = V3{32u, 1u, 1u};
+    plan.numFrames = V3{8u, 1u, 1u};
+    heuristic::clampFrameExtentsToDeviceLimits(plan, V3{64u, 1024u, 1024u}, V3{65535u, 65535u, 2'147'483'647u});
+    CHECK(plan.frameExtents == V3{32u, 1u, 1u});
+    CHECK(plan.numFrames == V3{8u, 1u, 1u});
+}
+
 TEST_CASE("transform selects the width-one rung for oneAPI Intel GPUs", "[transform][heuristic]")
 {
     STATIC_REQUIRE(heuristic::transformMaxSelectedSimdWidth<deviceKind::IntelGpu>(4u) == 1u);

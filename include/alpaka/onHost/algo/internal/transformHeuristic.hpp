@@ -383,6 +383,37 @@ namespace alpaka::onHost::internal
         }
     };
 
+    /** Clamp frame extents to the per-dimension device limits.
+     *
+     * computeSimdFrameSchedule bounds the frame-extent product, but a single slow dimension can still exceed the
+     * backend's per-dimension thread limit (CUDA limits the z dimension to 64). Split the frame extent down to the
+     * largest power of two that fits and raise the frame count by the same factor, which keeps the covered product
+     * unchanged. The transform remainder handling covers any part that the block-grid cap drops.
+     */
+    template<typename T_ExtentVec, typename T_LimitVec>
+    void clampFrameExtentsToDeviceLimits(
+        TransformPlan<T_ExtentVec>& plan,
+        T_LimitVec const& maxThreadsPerBlock,
+        T_LimitVec const& maxBlocksPerGrid)
+    {
+        for(uint32_t d = 0u; d < T_ExtentVec::dim(); ++d)
+        {
+            using IndexType = std::remove_reference_t<decltype(plan.frameExtents[d])>;
+            uint64_t const maxThreads = std::max<uint64_t>(1u, static_cast<uint64_t>(maxThreadsPerBlock[d]));
+            auto const limit = static_cast<IndexType>(largestPowerOfTwo(maxThreads));
+            if(plan.frameExtents[d] <= limit)
+                continue;
+
+            auto const split = static_cast<uint64_t>(plan.frameExtents[d]) / static_cast<uint64_t>(limit);
+            plan.frameExtents[d] = limit;
+            uint64_t const maxBlocks = std::max<uint64_t>(1u, static_cast<uint64_t>(maxBlocksPerGrid[d]));
+            uint64_t const frames = std::min<uint64_t>(
+                maxBlocks,
+                std::max<uint64_t>(1u, saturatingMul(static_cast<uint64_t>(plan.numFrames[d]), split)));
+            plan.numFrames[d] = static_cast<IndexType>(frames);
+        }
+    }
+
     /** Generic preference order for two transform candidates.
      *
      * A saturating candidate always wins. Among saturating candidates the wider SIMD width wins, then the smaller
