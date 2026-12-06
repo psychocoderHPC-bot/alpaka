@@ -137,6 +137,13 @@ TEST_CASE("transform CPU factor is guarded by problem size and SIMD width", "[tr
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 16384u, 48u) == 32u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 32768u, 48u) == 64u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 65536u, 48u) == 64u);
+    // 144-thread Sapphire Rapids: work per core is one at n=2048, so the factor is one, not four.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 2048u, 144u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 4096u, 144u) == 2u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 8192u, 144u) == 4u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 16384u, 144u) == 8u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 32768u, 144u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 65536u, 144u) == 32u);
     // NumaCpu follows the same rule.
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::NumaCpu>(64u, 4096u, 28u) == 16u);
     // GPUs ignore the work guard.
