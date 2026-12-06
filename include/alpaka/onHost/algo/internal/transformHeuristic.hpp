@@ -396,6 +396,9 @@ namespace alpaka::onHost::internal
         T_LimitVec const& maxThreadsPerBlock,
         T_LimitVec const& maxBlocksPerGrid)
     {
+        /* frameExtents, numFrames and both limit vectors use alpaka index order (z, y, x). The device-property
+         * adapters reverse the CUDA/SYCL arrays into this order, so index d names the same dimension in every
+         * vector. */
         for(uint32_t d = 0u; d < T_ExtentVec::dim(); ++d)
         {
             using IndexType = std::remove_reference_t<decltype(plan.frameExtents[d])>;
