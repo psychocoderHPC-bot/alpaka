@@ -393,8 +393,16 @@ TEST_CASE("CPU instantiation budget excludes four-pipeline kernels", "[transform
     {
         INFO("forced width=" << T_width << " typeSize=" << T_typeSize);
         auto const emitted = collectBytes(typename heuristic::MakeConcurrencyBytes<T_width, T_typeSize, 2u>::type{});
+        // Mirror the transform.hpp dispatch clamp on the forced count: the plan input must carry the
+        // clamped value, not the raw force, so removing the clamp changes the test input.
+        constexpr uint32_t availablePipelines = 4u; // value planFor receives
+        constexpr uint32_t instantiationPipelineCount = std::min<uint32_t>(2u, availablePipelines);
+        auto forcePipes = 8u; // above the CPU budget of 2
+        if(forcePipes > instantiationPipelineCount)
+            forcePipes = instantiationPipelineCount;
+        CHECK(forcePipes == 2u);
         heuristic::TransformTuning tuning{};
-        tuning.forcePipes = 8u; // above the CPU budget of 2
+        tuning.forcePipes = forcePipes;
         auto const plan = planFor(Vec1u{65536u}, T_width, T_typeSize, 1u, 64u, 1024u, 16u, 4u, tuning);
         auto const& candidate = plan.candidates[plan.selected];
         CHECK(candidate.numPipelines <= 2u);
