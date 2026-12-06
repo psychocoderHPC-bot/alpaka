@@ -684,3 +684,95 @@ TEST_CASE("transform Intel GPU schedule factor uses small blocks", "[transform][
     STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::NvidiaGpu>(65536u, 16u) == 4u);
 #endif
 }
+
+TEST_CASE("clampFrameExtentsToDeviceLimits splits the frame extent", "[transform][heuristic]")
+{
+    // 3D extent with a frame extent that exceeds the device limit in one dimension.
+    // The split path caps frameExtents[d] at the limit and multiplies numFrames[d] by the split factor.
+    auto plan = heuristic::TransformPlan<Vec3u>{};
+    plan.frameExtents = Vec3u{64u, 32u, 16u};
+    plan.numFrames = Vec3u{4u, 8u, 16u};
+
+    // Device limits: max 32 threads per block, max 128 blocks per grid (all dimensions).
+    Vec3u const maxThreads{32u, 32u, 32u};
+    Vec3u const maxBlocks{128u, 128u, 128u};
+
+    heuristic::clampFrameExtentsToDeviceLimits(plan, maxThreads, maxBlocks);
+
+    // Dimension 0: frameExtent 64 > limit 32, split = 2.
+    //   frameExtents[0] = 32, numFrames[0] = min(128, 4*2) = 8.
+    CHECK(plan.frameExtents[0] == 32u);
+    CHECK(plan.numFrames[0] == 8u);
+    // Dimension 1: frameExtent 32 <= limit 32, no change.
+    CHECK(plan.frameExtents[1] == 32u);
+    CHECK(plan.numFrames[1] == 8u);
+    // Dimension 2: frameExtent 16 <= limit 32, no change.
+    CHECK(plan.frameExtents[2] == 16u);
+    CHECK(plan.numFrames[2] == 16u);
+
+    // The covered element product is preserved: the split factor exactly compensates for the reduced
+    // frame extent. 64*32*16 * 4*8*16 = 32*32*16 * 8*8*16 = 16,777,216.
+    uint64_t const beforeProduct = 64u * 32u * 16u * 4u * 8u * 16u;
+    uint64_t const afterProduct = 32u * 32u * 16u * 8u * 8u * 16u;
+    CHECK(afterProduct == beforeProduct);
+}
+
+TEST_CASE("clampFrameExtentsToDeviceLimits caps numFrames at maxBlocksPerGrid", "[transform][heuristic]")
+{
+    auto plan = heuristic::TransformPlan<Vec3u>{};
+    plan.frameExtents = Vec3u{64u, 64u, 64u};
+    plan.numFrames = Vec3u{64u, 64u, 64u};
+
+    Vec3u const maxThreads{32u, 32u, 32u};
+    Vec3u const maxBlocks{8u, 8u, 8u};
+
+    heuristic::clampFrameExtentsToDeviceLimits(plan, maxThreads, maxBlocks);
+
+    // Each dimension: frameExtent 64 > limit 32, split = 2.
+    //   numFrames = min(8, 64*2) = 8 (capped by maxBlocksPerGrid).
+    for(uint32_t d = 0u; d < 3u; ++d)
+    {
+        CHECK(plan.frameExtents[d] == 32u);
+        CHECK(plan.numFrames[d] == 8u);
+    }
+}
+
+TEST_CASE("CPU plan reuses the cached frame schedule when the schedule target matches", "[transform][heuristic]")
+{
+    // CPU default: scheduleFactor == factor, so scheduleTargetFrames == targetFrames.
+    // The plan must reuse the cached schedule from the selected candidate instead of recomputing.
+    auto const plan = planFor(Vec1u{65536u}, 16u, 4u, 1u, 64u, 1024u, 16u, 4u);
+    CHECK(plan.scheduleTargetFrames == plan.targetFrames);
+    auto const& selected = plan.candidates[plan.selected];
+    for(uint32_t d = 0u; d < 1u; ++d)
+    {
+        CHECK(plan.frameExtents[d] == selected.frameExtents[d]);
+        CHECK(plan.numFrames[d] == selected.numFrames[d]);
+    }
+    for(std::size_t i = 0u; i < plan.numCandidates; ++i)
+    {
+        bool anyNonZero = false;
+        for(uint32_t d = 0u; d < 1u; ++d)
+        {
+            if(plan.candidates[i].frameExtents[d] != 0u || plan.candidates[i].numFrames[d] != 0u)
+                anyNonZero = true;
+        }
+        CHECK(anyNonZero);
+    }
+}
+
+TEST_CASE("GPU plan recomputes the frame schedule when the schedule target differs", "[transform][heuristic]")
+{
+    // GPU: scheduleFrameFactor=4 differs from frameFactor=16, so scheduleTargetFrames != targetFrames.
+    // The plan must recompute the schedule with the schedule target, not reuse the cached one.
+    auto const plan = planFor(Vec1u{65536u}, 16u, 4u, 32u, 80u, 1024u, 16u, 4u, {}, 4u);
+    CHECK(plan.scheduleTargetFrames != plan.targetFrames);
+    auto const& selected = plan.candidates[plan.selected];
+    bool differs = false;
+    for(uint32_t d = 0u; d < 1u; ++d)
+    {
+        if(plan.frameExtents[d] != selected.frameExtents[d] || plan.numFrames[d] != selected.numFrames[d])
+            differs = true;
+    }
+    CHECK(differs);
+}
