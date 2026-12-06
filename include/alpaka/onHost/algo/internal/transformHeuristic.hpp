@@ -42,6 +42,30 @@ namespace alpaka::onHost::internal
     inline constexpr std::size_t transformMaxCandidates = transformMaxWidthRungs * transformMaxPipelineRungs;
     static_assert(transformMaxPipelineRungs <= transformMaxPipeLadderLength);
 
+    /** Count the width ladder rungs from fullSimdWidth down to 1 by halving.
+     *
+     * The scan descends the width ladder by halving from fullSimdWidth to 1, giving log2(fullSimdWidth) + 1
+     * rungs for a power-of-two width. This bound ensures the fixed candidate array is large enough for the
+     * widest configuration the dispatch can instantiate.
+     */
+    inline constexpr std::size_t maxSimdWidthRungs(uint32_t fullSimdWidth)
+    {
+        std::size_t rungs = 0u;
+        for(uint32_t w = std::max<uint32_t>(1u, fullSimdWidth);; w /= 2u)
+        {
+            ++rungs;
+            if(w == 1u)
+                break;
+        }
+        return rungs;
+    }
+
+    /* The widest SIMD width the dispatch can instantiate is 32 (AVX-512 float). At that width the ladder has
+     * 6 rungs (32, 16, 8, 4, 2, 1) and the pipeline ladder has at most 8, giving 48 candidates. The fixed
+     * array holds 128, so the scan can never overflow. A future SIMD width above 1024 elements (11 rungs)
+     * would produce 88 candidates, still below 128, but this guard makes the invariant explicit. */
+    static_assert(maxSimdWidthRungs(32u) * transformMaxPipelineRungs <= transformMaxCandidates);
+
     /** Clamp a backend pipeline count into the supported ladder range. */
     constexpr uint32_t clampTransformPipelines(uint32_t availablePipelines)
     {
