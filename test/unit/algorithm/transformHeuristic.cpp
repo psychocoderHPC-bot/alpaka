@@ -75,6 +75,9 @@ TEST_CASE("transform frame factor is compile-time device kind based", "[transfor
     // AVX-512-sized CPU vectors use the high target as well.
     STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(64u) == 16u);
     STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NumaCpu>(64u) == 16u);
+    // Narrow 16-byte CPU vectors (NEON, SSE) use the high target too.
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(16u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NumaCpu>(16u) == 16u);
     // GPUs always use the high target.
     STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::AmdGpu>(32u) == 16u);
     STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NvidiaGpu>(32u) == 16u);
@@ -89,11 +92,25 @@ TEST_CASE("transform frame factor is compile-time device kind based", "[transfor
 #endif
 }
 
-TEST_CASE("transform AVX-512 CPU factor is guarded by problem size", "[transform][heuristic]")
+TEST_CASE("transform CPU factor is guarded by problem size and SIMD width", "[transform][heuristic]")
 {
 #if !defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
     // AVX2 CPU vectors never use a high target.
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(32u, 65536u, 28u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(32u, 2048u, 72u) == 1u);
+    // Narrow 16-byte CPU vectors keep one frame below 2048 elements.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 1024u, 72u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 2047u, 72u) == 1u);
+    // 72-core GH200 NEON: 2048/576 -> 4, 8192/576 -> 8, 16384/576 -> 16,
+    // 32768/576 -> 32, 65536/576 -> 64.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 2048u, 72u) == 4u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 8192u, 72u) == 8u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 16384u, 72u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 32768u, 72u) == 32u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 65536u, 72u) == 64u);
+    // 14-core SSE host: 65536/112 -> 64, not the AVX-512 cap of 32.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 65536u, 14u) == 64u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::NumaCpu>(16u, 65536u, 72u) == 64u);
     // AVX-512 CPU vectors keep one frame below 2048 elements.
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 512u, 28u) == 1u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 1024u, 28u) == 1u);

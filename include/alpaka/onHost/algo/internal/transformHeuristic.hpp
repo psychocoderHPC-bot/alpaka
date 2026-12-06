@@ -214,10 +214,10 @@ namespace alpaka::onHost::internal
      *
      * GPU-like devices multiply the scheduling unit count by sixteen to keep enough independent frames in flight.
      * The value sixteen comes from a cross-device scan (GH200, 2080 Ti, GV100, V100, Radeon VII, Arc) and does not
-     * depend on the vendor. CPU-like devices use one frame per scheduling unit for AVX2-sized vectors. AVX-512-sized
-     * vectors need the same high target to reach the frame count where load balance pays off; the caller guards the
-     * CPU case by the amount of work. The factor can be overridden for experiments with the
-     * ALPAKA_TRANSFORM_FRAME_FACTOR compile-time macro.
+     * depend on the vendor. CPU-like devices use one frame per scheduling unit for AVX2-sized (32-byte) vectors.
+     * AVX-512-sized and narrow (16-byte, for example NEON or SSE) vectors need the same high target to reach the
+     * frame count where load balance pays off; the caller guards the CPU case by the amount of work. The factor can
+     * be overridden for experiments with the ALPAKA_TRANSFORM_FRAME_FACTOR compile-time macro.
      */
     template<typename T_DeviceKind>
     constexpr uint64_t transformFrameFactor(uint32_t simdBytes)
@@ -229,7 +229,7 @@ namespace alpaka::onHost::internal
         if constexpr(
             std::is_same_v<T_DeviceKind, alpaka::deviceKind::Cpu>
             || std::is_same_v<T_DeviceKind, alpaka::deviceKind::NumaCpu>)
-            return simdBytes >= 64u ? 16u : 1u;
+            return (simdBytes >= 64u || simdBytes <= 16u) ? 16u : 1u;
         else
             return 16u;
 #endif
@@ -237,11 +237,14 @@ namespace alpaka::onHost::internal
 
     /** Frame factor for a concrete problem.
      *
-     * AVX2-sized CPU vectors keep one frame per scheduling unit at every size. AVX-512-sized CPU vectors start at
-     * one frame for small problems and then scale the target with the work per core: one doubling per doubling of
-     * `totalElements / (8 * MP)`, clamped to four and 32. Below 2048 elements the extra frames only add overhead.
-     * On the 28-core Xeon W-2175 this picks 8 at n=2048, 16 at n=4096, and 32 from n=8192; on the 48-core Gold
-     * 6136 it picks 4, 8, and 16 at the same sizes. GPU-like devices always use their compile-time factor.
+     * AVX2-sized CPU vectors keep one frame per scheduling unit at every size. AVX-512-sized and narrow (16-byte)
+     * CPU vectors start at one frame for small problems and then scale the target with the work per core: one
+     * doubling per doubling of `totalElements / (8 * MP)`, clamped to four. The upper clamp is 32 for AVX-512 and
+     * 64 for narrow vectors, because the smaller per-thread work leaves more room for independent frames. Below
+     * 2048 elements the extra frames only add overhead. On the 28-core Xeon W-2175 this picks 8 at n=2048, 16 at
+     * n=4096, and 32 from n=8192; on the 48-core Gold 6136 it picks 4, 8, and 16 at the same sizes. On the 72-core
+     * GH200 CPU it picks 4, 8, 16, 32 and 64 at n=2048/8192/16384/32768/65536, which is 7% faster at 2048, parity
+     * at 8192, and 7-12% faster from 16384 to 65536. GPU-like devices always use their compile-time factor.
      */
     template<typename T_DeviceKind>
     constexpr uint64_t transformFrameFactorForExtent(
@@ -262,7 +265,8 @@ namespace alpaka::onHost::internal
             uint64_t const workPerCore
                 = totalElements / std::max<uint64_t>(1u, saturatingMul(8u, multiProcessorCount));
             uint64_t const scaled = largestPowerOfTwo(std::max<uint64_t>(1u, workPerCore));
-            return std::clamp<uint64_t>(scaled, 4u, 32u);
+            uint64_t const maxFactor = simdBytes >= 64u ? 32u : 64u;
+            return std::clamp<uint64_t>(scaled, 4u, maxFactor);
         }
         return factor;
 #endif
