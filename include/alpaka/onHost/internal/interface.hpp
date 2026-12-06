@@ -610,6 +610,13 @@ namespace alpaka::onHost
             return value != nullptr && std::strcmp(value, "old") == 0;
         }
 
+        /** Upper bound for the frame extent (threads per block) on every backend and API.
+         *
+         * The SIMD frame schedule never produces a frame-extent product larger than this value. The transform
+         * heuristic additionally applies it per dimension after the device per-dimension limits.
+         */
+        inline constexpr uint64_t frameExtentUpperLimit = 512u;
+
         /** Frame extents and frame counts produced by the SIMD scheduling arithmetic. */
         template<typename T_ExtentVec>
         struct SimdFrameSchedule
@@ -622,7 +629,7 @@ namespace alpaka::onHost
          *
          * The result depends only on the problem extents and the device limits, so it can be unit tested with
          * GPU-like constants on a host build. Frame extents are powers of two and their product is bounded by
-         * min(512, maxThreadsPerBlock).
+         * min(frameExtentUpperLimit, maxThreadsPerBlock).
          *
          * Coverage rule. With E = elementsPerThread, c = extent / E (floor) and n = ceil(extent / E) on the fast
          * dimension and c = n = extent on the slow dimensions, the produced frame extents F_d and frame counts K_d
@@ -653,7 +660,7 @@ namespace alpaka::onHost
             uint64_t const warpSize = std::max<uint64_t>(1u, warpSizeIn);
             uint64_t const numMultiProcessors = std::max<uint64_t>(1u, numMultiProcessorsIn);
             uint64_t const maxThreadsPerBlock = std::max<uint64_t>(1u, maxThreadsPerBlockIn);
-            uint64_t const frameElementCap = std::min<uint64_t>(512u, maxThreadsPerBlock);
+            uint64_t const frameElementCap = std::min<uint64_t>(frameExtentUpperLimit, maxThreadsPerBlock);
 
             auto const largestPowerOfTwo = [](uint64_t value) -> uint64_t
             {

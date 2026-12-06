@@ -402,7 +402,9 @@ namespace alpaka::onHost::internal
         for(uint32_t d = 0u; d < T_ExtentVec::dim(); ++d)
         {
             using IndexType = std::remove_reference_t<decltype(plan.frameExtents[d])>;
-            uint64_t const maxThreads = std::max<uint64_t>(1u, static_cast<uint64_t>(maxThreadsPerBlock[d]));
+            uint64_t const maxThreads = std::max<uint64_t>(
+                1u,
+                std::min<uint64_t>(frameExtentUpperLimit, static_cast<uint64_t>(maxThreadsPerBlock[d])));
             auto const limit = static_cast<IndexType>(largestPowerOfTwo(maxThreads));
             if(plan.frameExtents[d] <= limit)
                 continue;
