@@ -237,14 +237,17 @@ namespace alpaka::onHost::internal
 
     /** Frame factor for a concrete problem.
      *
-     * AVX2-sized CPU vectors keep one frame per scheduling unit at every size. AVX-512-sized and narrow (16-byte)
-     * CPU vectors start at one frame for small problems and then scale the target with the work per core: one
-     * doubling per doubling of `totalElements / (8 * MP)`, clamped to four. The upper clamp is 32 for AVX-512 and
-     * 64 for narrow vectors, because the smaller per-thread work leaves more room for independent frames. Below
-     * 2048 elements the extra frames only add overhead. On the 28-core Xeon W-2175 this picks 8 at n=2048, 16 at
-     * n=4096, and 32 from n=8192; on the 48-core Gold 6136 it picks 4, 8, and 16 at the same sizes. On the 72-core
-     * GH200 CPU it picks 4, 8, 16, 32 and 64 at n=2048/8192/16384/32768/65536, which is 7% faster at 2048, parity
-     * at 8192, and 7-12% faster from 16384 to 65536. GPU-like devices always use their compile-time factor.
+     * AVX2-sized CPU vectors keep one frame per scheduling unit at every size. AVX-512-sized CPU vectors start at
+     * one frame for small problems and then scale with the work per core: one doubling per doubling of
+     * `totalElements / (8 * MP)`, clamped to four and 32. On the 28-core Xeon W-2175 this picks 8 at n=2048, 16 at
+     * n=4096, and 32 from n=8192; on the 48-core Gold 6136 it picks 4, 8, and 16 at the same sizes.
+     *
+     * Narrow 16-byte CPU vectors use a steeper extent ramp: one doubling per 256 elements, starting at eight. The
+     * cap is 32 below 32 scheduling units and 64 at 32 or more, because a low-core CPU saturates its frame
+     * parallelism earlier. On the 72-core GH200 CPU this picks 8, 16, 32, 64, 64 and 64 at
+     * n=2048/4096/8192/16384/32768/65536. On a 14-thread SSE host it picks 8, 16, 32, 32, 32 and 32 at the same
+     * sizes. Below 2048 elements the extra frames only add overhead. GPU-like devices always use their compile-time
+     * factor.
      */
     template<typename T_DeviceKind>
     constexpr uint64_t transformFrameFactorForExtent(
@@ -262,11 +265,16 @@ namespace alpaka::onHost::internal
         {
             if(factor <= 1u || totalElements < 2048u)
                 return 1u;
-            uint64_t const workPerCore
-                = totalElements / std::max<uint64_t>(1u, saturatingMul(8u, multiProcessorCount));
-            uint64_t const scaled = largestPowerOfTwo(std::max<uint64_t>(1u, workPerCore));
-            uint64_t const maxFactor = simdBytes >= 64u ? 32u : 64u;
-            return std::clamp<uint64_t>(scaled, 4u, maxFactor);
+            if(simdBytes >= 64u)
+            {
+                uint64_t const workPerCore
+                    = totalElements / std::max<uint64_t>(1u, saturatingMul(8u, multiProcessorCount));
+                uint64_t const scaled = largestPowerOfTwo(std::max<uint64_t>(1u, workPerCore));
+                return std::clamp<uint64_t>(scaled, 4u, 32u);
+            }
+            uint64_t const scaled = largestPowerOfTwo(std::max<uint64_t>(1u, totalElements / 256u));
+            uint64_t const maxFactor = multiProcessorCount >= 32u ? 64u : 32u;
+            return std::clamp<uint64_t>(scaled, 8u, maxFactor);
         }
         return factor;
 #endif
