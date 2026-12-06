@@ -386,27 +386,28 @@ TEST_CASE("CPU instantiation budget excludes four-pipeline kernels", "[transform
     checkBudget.template operator()<1u, 4u>();
     checkBudget.template operator()<1u, 8u>();
 
-    /* Tuning-forced path: a forcePipes above the CPU budget is clamped to the budget, so the selected
-     * candidate never exceeds the instantiation range. This is the case that would silently fire the
-     * dispatch ALPAKA_ASSERT if the clamp were removed. */
+    /* Tuning-forced path: a forcePipes above the CPU budget is clamped to the budget before the scan,
+     * so the selected candidate never exceeds the instantiation range. The clamp lives in
+     * clampTransformTuningToPipelines, the same function the dispatch path applies in transform.hpp,
+     * so a removed or wrong clamp changes the value this test feeds to planFor and the selected
+     * candidate, not just the fallback. */
     auto const checkForced = [&]<uint32_t T_width, uint32_t T_typeSize>()
     {
         INFO("forced width=" << T_width << " typeSize=" << T_typeSize);
         auto const emitted = collectBytes(typename heuristic::MakeConcurrencyBytes<T_width, T_typeSize, 2u>::type{});
-        // Mirror the transform.hpp dispatch clamp on the forced count: the plan input must carry the
-        // clamped value, not the raw force, so removing the clamp changes the test input.
-        constexpr uint32_t availablePipelines = 4u; // value planFor receives
-        constexpr uint32_t instantiationPipelineCount = std::min<uint32_t>(2u, availablePipelines);
-        auto forcePipes = 8u; // above the CPU budget of 2
-        if(forcePipes > instantiationPipelineCount)
-            forcePipes = instantiationPipelineCount;
-        CHECK(forcePipes == 2u);
         heuristic::TransformTuning tuning{};
-        tuning.forcePipes = forcePipes;
+        tuning.forcePipes = 4u; // exists in the CPU ladder but is above the instantiation budget of 2
+        tuning = heuristic::clampTransformTuningToPipelines(tuning, 2u);
+        CHECK(tuning.forcePipes.has_value());
+        CHECK(*tuning.forcePipes == 2u);
         auto const plan = planFor(Vec1u{65536u}, T_width, T_typeSize, 1u, 64u, 1024u, 16u, 4u, tuning);
         auto const& candidate = plan.candidates[plan.selected];
         CHECK(candidate.numPipelines <= 2u);
         CHECK(std::find(emitted.begin(), emitted.end(), candidate.concurrencyBytes) != emitted.end());
+        // A forced count at or below the budget is left untouched.
+        heuristic::TransformTuning keepOne{};
+        keepOne.forcePipes = 1u;
+        CHECK(heuristic::clampTransformTuningToPipelines(keepOne, 2u).forcePipes == 1u);
     };
     checkForced.template operator()<16u, 4u>();
     checkForced.template operator()<8u, 4u>();

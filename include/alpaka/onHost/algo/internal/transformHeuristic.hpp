@@ -394,6 +394,19 @@ namespace alpaka::onHost::internal
         std::optional<uint64_t> scheduleFactor;
     };
 
+    /** Clamp a forced pipeline count to the kernels the dispatch actually instantiates.
+     *
+     * A forced count above the CPU instantiation budget has no matching candidate. The scan would fall back to the
+     * full ladder for an absent count, but a count that exists in the ladder but was not instantiated would dispatch
+     * an empty pack. Clamp it before the scan.
+     */
+    inline constexpr TransformTuning clampTransformTuningToPipelines(TransformTuning tuning, uint32_t maxPipelines)
+    {
+        if(tuning.forcePipes.has_value() && *tuning.forcePipes > maxPipelines)
+            tuning.forcePipes = maxPipelines;
+        return tuning;
+    }
+
 #if defined(ALPAKA_TRANSFORM_TUNING)
     inline std::optional<uint64_t> transformEnvUint64(char const* name)
     {
