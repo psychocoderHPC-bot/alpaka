@@ -408,6 +408,21 @@ TEST_CASE("CPU instantiation budget excludes four-pipeline kernels", "[transform
         heuristic::TransformTuning keepOne{};
         keepOne.forcePipes = 1u;
         CHECK(heuristic::clampTransformTuningToPipelines(keepOne, 2u).forcePipes == 1u);
+        // Direct selection check: the CPU ladder at availablePipelines=4 contains a four-pipeline
+        // candidate, so a forced four-pipeline scan could select one. The clamp is what keeps the
+        // selected candidate inside the instantiation budget: with the clamped tuning the scan never
+        // returns more than two pipelines, while the unclamped forcePipes=4 would select the four-pipe
+        // candidate. This is the assertion that fails if the clamp is removed, independent of planFor.
+        bool hasFourPipe = false;
+        for(auto const& c : plan.candidatesView())
+            hasFourPipe = hasFourPipe || c.numPipelines == 4u;
+        CHECK(hasFourPipe);
+        auto const clampedSelectedIndex = heuristic::selectTransformCandidate(plan.candidatesView(), tuning);
+        CHECK(plan.candidates[clampedSelectedIndex].numPipelines <= 2u);
+        heuristic::TransformTuning rawFour{};
+        rawFour.forcePipes = 4u;
+        auto const rawSelectedIndex = heuristic::selectTransformCandidate(plan.candidatesView(), rawFour);
+        CHECK(plan.candidates[rawSelectedIndex].numPipelines == 4u);
     };
     checkForced.template operator()<16u, 4u>();
     checkForced.template operator()<8u, 4u>();
