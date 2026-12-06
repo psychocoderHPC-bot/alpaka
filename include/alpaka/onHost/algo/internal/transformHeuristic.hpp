@@ -430,7 +430,12 @@ namespace alpaka::onHost::internal
     }
 #endif
 
-    /** One candidate SIMD width / pipeline combination together with its frame schedule. */
+    /** One candidate SIMD width / pipeline combination together with its frame schedule.
+     *
+     * frameExtents and numFrames hold the selection-target schedule computed during the scan. When the
+     * schedule target equals the selection target (the CPU default), the plan reuses these values instead
+     * of recomputing the schedule. The GPU path uses a different schedule factor and recomputes.
+     */
     template<typename T_ExtentVec>
     struct TransformCandidate
     {
@@ -440,6 +445,8 @@ namespace alpaka::onHost::internal
         uint32_t concurrencyBytes;
         uint64_t totalFrames;
         bool saturates;
+        T_ExtentVec frameExtents = T_ExtentVec::fill(0);
+        T_ExtentVec numFrames = T_ExtentVec::fill(0);
     };
 
     /** Complete candidate scan and the selected candidate. */
@@ -711,13 +718,16 @@ namespace alpaka::onHost::internal
                     plan.targetFrames,
                     maxThreadsPerBlock);
                 uint64_t const totalFrames = totalFrameCount(schedule.numFrames);
-                plan.candidates[plan.numCandidates++] = TransformCandidate<T_ExtentVec>{
-                    width,
-                    numPipelines,
-                    elementsPerThread,
-                    static_cast<uint32_t>(static_cast<uint64_t>(elementsPerThread) * typeSize),
-                    totalFrames,
-                    totalFrames >= plan.saturationTarget};
+                auto& candidate = plan.candidates[plan.numCandidates++];
+                candidate.simdWidth = width;
+                candidate.numPipelines = numPipelines;
+                candidate.elementsPerThread = elementsPerThread;
+                candidate.concurrencyBytes
+                    = static_cast<uint32_t>(static_cast<uint64_t>(elementsPerThread) * typeSize);
+                candidate.totalFrames = totalFrames;
+                candidate.saturates = totalFrames >= plan.saturationTarget;
+                candidate.frameExtents = schedule.frameExtents;
+                candidate.numFrames = schedule.numFrames;
             }
             if(width == 1u || plan.numCandidates >= transformMaxCandidates)
                 break;
@@ -741,14 +751,28 @@ namespace alpaka::onHost::internal
         /* Only the selected candidate needs its frame schedule. Recompute it once instead of storing a schedule in
          * every candidate. */
         auto const& selectedCandidate = plan.candidates[plan.selected];
-        auto const selectedSchedule = computeSimdFrameSchedule(
-            extentMd,
-            selectedCandidate.elementsPerThread,
-            warpSize,
-            plan.scheduleTargetFrames,
-            maxThreadsPerBlock);
-        plan.frameExtents = selectedSchedule.frameExtents;
-        plan.numFrames = selectedSchedule.numFrames;
+
+        /* The scan loop already computed the frame schedule for every candidate with the selection target.
+         * When the schedule target equals the selection target (the CPU default: scheduleFactor == factor),
+         * the cached result is identical to the one a second call would produce. Reuse it to save the
+         * redundant computation. The GPU path uses a different schedule factor, so it falls through to
+         * the second call. */
+        if(plan.scheduleTargetFrames == plan.targetFrames)
+        {
+            plan.frameExtents = selectedCandidate.frameExtents;
+            plan.numFrames = selectedCandidate.numFrames;
+        }
+        else
+        {
+            auto const selectedSchedule = computeSimdFrameSchedule(
+                extentMd,
+                selectedCandidate.elementsPerThread,
+                warpSize,
+                plan.scheduleTargetFrames,
+                maxThreadsPerBlock);
+            plan.frameExtents = selectedSchedule.frameExtents;
+            plan.numFrames = selectedSchedule.numFrames;
+        }
         return plan;
     }
 } // namespace alpaka::onHost::internal

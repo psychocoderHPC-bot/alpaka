@@ -166,6 +166,7 @@ TEST_CASE("transform pipeline ladder follows the available pipeline count", "[tr
     checkLadder(3u, {1u, 2u, 3u});
     checkLadder(4u, {1u, 2u, 4u});
     checkLadder(8u, {1u, 2u, 4u, 8u});
+    checkLadder(12u, {1u, 2u, 4u, 8u, 12u});
     checkLadder(64u, {1u, 2u, 4u, 8u, 16u, 32u, 64u});
 }
 
@@ -329,6 +330,8 @@ TEST_CASE("transform candidate enumeration covers width one and every dispatch b
     checkCoverage.template operator()<2u, 8u, 1u>();
     checkCoverage.template operator()<8u, 4u, 3u>();
     checkCoverage.template operator()<8u, 8u, 8u>();
+    checkCoverage.template operator()<8u, 4u, 12u>();
+    checkCoverage.template operator()<4u, 4u, 64u>();
 }
 
 TEST_CASE("CPU instantiation budget excludes four-pipeline kernels", "[transform][heuristic]")
