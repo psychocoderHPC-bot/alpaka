@@ -82,13 +82,16 @@ TEST_CASE("transform AVX-512 CPU factor is guarded by problem size", "[transform
 #if !defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
     // AVX2 CPU vectors never use the high target.
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(32u, 65536u, 28u) == 1u);
-    // AVX-512 CPU vectors need at least 1024 elements and 16 elements per scheduling unit.
+    // AVX-512 CPU vectors need at least max(1024, 64*MP) elements.
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 512u, 28u) == 1u);
-    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 4095u, 28u) == 1u);
-    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 4096u, 28u) == 16u);
-    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 4096u, 28u) == 16u);
-    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 8191u, 512u) == 1u);
-    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 8192u, 512u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 1024u, 28u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 1791u, 28u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 1792u, 28u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 2048u, 28u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 2048u, 48u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 3072u, 48u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 32767u, 512u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 32768u, 512u) == 16u);
     // GPUs ignore the work guard.
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::NvidiaGpu>(32u, 256u, 80u) == 16u);
 #endif

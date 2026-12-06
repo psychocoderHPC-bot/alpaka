@@ -237,10 +237,10 @@ namespace alpaka::onHost::internal
 
     /** Frame factor for a concrete problem.
      *
-     * The AVX-512 CPU target only pays off once the problem is large enough to amortize the extra frames. On the
-     * measured Xeon hosts the factor stays one below 4096 elements and below sixteen elements per scheduling unit,
-     * where the extra frames add overhead instead of improving load balance. GPU-like devices always use their
-     * compile-time factor.
+     * The AVX-512 CPU target only pays off once the problem is large enough to amortize the extra frames. The
+     * threshold scales with the scheduling-unit count so a medium Xeon problem uses the high target while a wider
+     * host waits longer; below max(1024, 64*MP) elements the extra frames add overhead. GPU-like devices always use
+     * their compile-time factor.
      */
     template<typename T_DeviceKind>
     constexpr uint64_t transformFrameFactorForExtent(
@@ -258,7 +258,7 @@ namespace alpaka::onHost::internal
                                    || std::is_same_v<T_DeviceKind, alpaka::deviceKind::NumaCpu>;
         if constexpr(isCpuKind)
         {
-            uint64_t const minElements = std::max<uint64_t>(4096u, saturatingMul(16u, multiProcessorCount));
+            uint64_t const minElements = std::max<uint64_t>(1024u, saturatingMul(64u, multiProcessorCount));
             if(factor > 1u && totalElements < minElements)
                 return 1u;
         }
