@@ -36,7 +36,9 @@ namespace
         uint64_t scheduleFrameFactor = 0u,
         uint32_t maxSimdWidth = 0u,
         uint32_t preferredElementsPerThread = 0u,
-        uint64_t minPreferredFrames = 0u)
+        uint64_t minPreferredFrames = 0u,
+        uint32_t fallbackElementsPerThread = 0u,
+        uint64_t fallbackMinFrames = 0u)
     {
         return heuristic::makeTransformPlan(
             extentMd,
@@ -51,7 +53,9 @@ namespace
             scheduleFrameFactor,
             maxSimdWidth,
             preferredElementsPerThread,
-            minPreferredFrames);
+            minPreferredFrames,
+            fallbackElementsPerThread,
+            fallbackMinFrames);
     }
 
     template<uint32_t... T_bytes>
@@ -477,9 +481,21 @@ TEST_CASE("transform raises elements per thread only while frames stay wide", "[
     CHECK(miPreferred.candidates[miPreferred.selected].elementsPerThread == 4u);
     CHECK(miPreferred.candidates[miPreferred.selected].totalFrames >= 220u);
 
-    // MI250X-like at n=16384: four elements per thread would leave only 64 frames, so the fallback stays.
+    // MI250X-like at n=16384: four elements per thread would leave only 64 frames, so without a fallback the
+    // selection stays at one element per thread.
     auto const miSmall = planFor(Vec1u{16384u}, 4u, 4u, 64u, 110u, 1024u, 16u, 2u, {}, 4u, 4u, 4u, 220u);
     CHECK(miSmall.candidates[miSmall.selected].elementsPerThread == 1u);
+
+    // The wide-wave fallback allows two elements per thread when 128 frames still cover every CU.
+    auto const miSmallFallback
+        = planFor(Vec1u{16384u}, 4u, 4u, 64u, 110u, 1024u, 16u, 2u, {}, 4u, 4u, 4u, 220u, 2u, 110u);
+    CHECK(miSmallFallback.candidates[miSmallFallback.selected].elementsPerThread == 2u);
+    CHECK(miSmallFallback.candidates[miSmallFallback.selected].totalFrames >= 110u);
+
+    // The fallback never drops below one frame per CU: at n=8192 two elements per thread leave 64 frames.
+    auto const miTinyFallback
+        = planFor(Vec1u{8192u}, 4u, 4u, 64u, 110u, 1024u, 16u, 2u, {}, 4u, 4u, 4u, 220u, 2u, 110u);
+    CHECK(miTinyFallback.candidates[miTinyFallback.selected].elementsPerThread == 1u);
 
     // GH200-like at n=65536: one element per thread is the saturation fallback, two is faster.
     auto const ghPreferred = planFor(Vec1u{65536u}, 4u, 4u, 32u, 132u, 1024u, 16u, 2u, {}, 4u, 4u, 2u, 1024u);

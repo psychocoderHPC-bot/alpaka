@@ -161,6 +161,8 @@ namespace alpaka::onHost::internal
             = std::is_same_v<std::decay_t<DeviceKindType>, alpaka::deviceKind::IntelGpu>;
         uint32_t preferredElementsPerThread = 0u;
         uint64_t minPreferredFrames = 0u;
+        uint32_t fallbackPreferredElementsPerThread = 0u;
+        uint64_t fallbackMinPreferredFrames = 0u;
         if constexpr(!isCpuDeviceKind && !isIntelGpuDeviceKind)
         {
             preferredElementsPerThread = transformPreferredElementsPerThread(warpSize, numSm);
@@ -169,7 +171,17 @@ namespace alpaka::onHost::internal
              * two elements per thread wins at n=65536 but loses at n=32768 while the grid still holds 1024
              * frames. Wide-wave GPUs keep the two-frames-per-CU floor. */
             if(warpSize < 64u)
+            {
                 minPreferredFrames = std::max<uint64_t>(minPreferredFrames, 1024u);
+            }
+            else
+            {
+                /* Wide-wave GPUs tolerate one frame per CU once the elements per thread are halved. On the
+                 * MI250X this keeps two elements per thread at n=16384 (12.9 ms) instead of one (16.4 ms) while
+                 * four elements per thread would leave only 64 frames. */
+                fallbackPreferredElementsPerThread = std::max<uint32_t>(1u, preferredElementsPerThread / 2u);
+                fallbackMinPreferredFrames = static_cast<uint64_t>(std::max<uint32_t>(1u, numSm));
+            }
         }
 
         TransformTuning tuning{};
@@ -190,7 +202,9 @@ namespace alpaka::onHost::internal
             scheduleFrameFactor,
             maxSimdWidth,
             preferredElementsPerThread,
-            minPreferredFrames);
+            minPreferredFrames,
+            fallbackPreferredElementsPerThread,
+            fallbackMinPreferredFrames);
 
         constexpr uint32_t dim = ExtentVecType::dim();
         clampFrameExtentsToDeviceLimits(

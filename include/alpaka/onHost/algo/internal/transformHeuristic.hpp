@@ -537,25 +537,36 @@ namespace alpaka::onHost::internal
         std::span<TransformCandidate<T_ExtentVec> const> candidates,
         std::size_t current,
         uint32_t preferredElementsPerThread,
-        uint64_t minFrames)
+        uint64_t minFrames,
+        uint32_t fallbackElementsPerThread = 0u,
+        uint64_t fallbackMinFrames = 0u)
     {
-        if(candidates.empty() || current >= candidates.size() || preferredElementsPerThread == 0u)
+        if(candidates.empty() || current >= candidates.size())
             return std::nullopt;
 
-        std::optional<std::size_t> best;
-        for(std::size_t i = 0u; i < candidates.size(); ++i)
+        auto const findCandidate = [&](uint32_t limit, uint64_t frames) -> std::optional<std::size_t>
         {
-            auto const& candidate = candidates[i];
-            if(candidate.elementsPerThread > preferredElementsPerThread)
-                continue;
-            if(candidate.elementsPerThread <= candidates[current].elementsPerThread)
-                continue;
-            if(candidate.totalFrames < minFrames)
-                continue;
-            if(!best.has_value() || candidate.elementsPerThread > candidates[*best].elementsPerThread)
-                best = i;
-        }
-        return best;
+            if(limit == 0u)
+                return std::nullopt;
+            std::optional<std::size_t> best;
+            for(std::size_t i = 0u; i < candidates.size(); ++i)
+            {
+                auto const& candidate = candidates[i];
+                if(candidate.elementsPerThread > limit)
+                    continue;
+                if(candidate.elementsPerThread <= candidates[current].elementsPerThread)
+                    continue;
+                if(candidate.totalFrames < frames)
+                    continue;
+                if(!best.has_value() || candidate.elementsPerThread > candidates[*best].elementsPerThread)
+                    best = i;
+            }
+            return best;
+        };
+
+        if(auto best = findCandidate(preferredElementsPerThread, minFrames))
+            return best;
+        return findCandidate(fallbackElementsPerThread, fallbackMinFrames);
     }
 
     /** Enumerate every width/pipeline candidate for a problem and select one.
@@ -592,7 +603,9 @@ namespace alpaka::onHost::internal
         uint64_t scheduleFrameFactor = 0u,
         uint32_t maxSimdWidth = 0u,
         uint32_t preferredElementsPerThread = 0u,
-        uint64_t minPreferredFrames = 0u)
+        uint64_t minPreferredFrames = 0u,
+        uint32_t fallbackPreferredElementsPerThread = 0u,
+        uint64_t fallbackMinPreferredFrames = 0u)
     {
         TransformPlan<T_ExtentVec> plan;
 
@@ -675,7 +688,9 @@ namespace alpaka::onHost::internal
                    plan.candidatesView(),
                    plan.selected,
                    preferredElementsPerThread,
-                   minPreferredFrames))
+                   minPreferredFrames,
+                   fallbackPreferredElementsPerThread,
+                   fallbackMinPreferredFrames))
                 plan.selected = *preferred;
         }
 
