@@ -159,6 +159,29 @@ TEST_CASE("transform schedule frame factor decouples the GPU block shape", "[tra
     CHECK(plan.numFrames == expected.numFrames);
 }
 
+TEST_CASE("transform selects the width-one rung for oneAPI Intel GPUs", "[transform][heuristic]")
+{
+    STATIC_REQUIRE(heuristic::transformMaxSelectedSimdWidth<deviceKind::IntelGpu>(4u) == 1u);
+    STATIC_REQUIRE(heuristic::transformMaxSelectedSimdWidth<deviceKind::NvidiaGpu>(4u) == 4u);
+    STATIC_REQUIRE(heuristic::transformMaxSelectedSimdWidth<deviceKind::Cpu>(16u) == 16u);
+
+    auto const plan = heuristic::makeTransformPlan(
+        Vec1u{65536u},
+        4u,
+        4u,
+        32u,
+        32u,
+        1024u,
+        16u,
+        4u,
+        heuristic::TransformTuning{},
+        4u,
+        1u);
+    auto const& candidate = plan.candidates[plan.selected];
+    CHECK(candidate.simdWidth == 1u);
+    CHECK(candidate.elementsPerThread == 1u);
+}
+
 TEST_CASE("transform saturation arithmetic does not wrap", "[transform][heuristic]")
 {
     constexpr uint64_t max = std::numeric_limits<uint64_t>::max();

@@ -294,6 +294,22 @@ namespace alpaka::onHost::internal
 #endif
     }
 
+    /** Largest SIMD width rung selection may use for a device kind.
+     *
+     * The oneAPI Intel GPU paths with a 4-wide float vector are 60-190x slower than width one on the Arc A770 for
+     * the miniBUDE transform at n=1024..65536. The width-one kernel keeps the same total work with scalar loads and
+     * restores the expected throughput, so IntelGpu selects from the width-one rung. Other device kinds keep the full
+     * width ladder.
+     */
+    template<typename T_DeviceKind>
+    constexpr uint32_t transformMaxSelectedSimdWidth(uint32_t fullSimdWidth)
+    {
+        if constexpr(std::is_same_v<T_DeviceKind, alpaka::deviceKind::IntelGpu>)
+            return 1u;
+        else
+            return fullSimdWidth;
+    }
+
     /** Runtime tuning knobs for the candidate scan.
      *
      * The defaults are empty and leave production behaviour unchanged. They are only populated from the environment
@@ -450,6 +466,7 @@ namespace alpaka::onHost::internal
      * @param availablePipelines backend pipeline count; the pipeline ladder is derived from it
      * @param tuning optional runtime overrides for experiments
      * @param scheduleFrameFactor frame factor for the final schedule; zero keeps the selection factor
+     * @param maxSimdWidth largest width the scan may select; zero keeps the full width ladder
      *
      * The factor-scaled target is passed directly to computeSimdFrameSchedule(), which rounds it down to a power of
      * two internally. Selection compares against that same effective target, so a non power-of-two scheduling-unit
@@ -466,7 +483,8 @@ namespace alpaka::onHost::internal
         uint64_t frameFactor,
         uint32_t availablePipelines,
         TransformTuning const& tuning = {},
-        uint64_t scheduleFrameFactor = 0u)
+        uint64_t scheduleFrameFactor = 0u,
+        uint32_t maxSimdWidth = 0u)
     {
         TransformPlan<T_ExtentVec> plan;
 
@@ -489,7 +507,8 @@ namespace alpaka::onHost::internal
         plan.scheduleTargetFrames = saturatingMul(scheduleFactor, multiProcessorCount);
 
         auto const ladder = makeTransformPipeLadder(clampTransformPipelines(availablePipelines));
-        uint32_t const widthStart = std::max<uint32_t>(1u, fullSimdWidth);
+        uint32_t const widthLimit = maxSimdWidth == 0u ? fullSimdWidth : std::min(fullSimdWidth, maxSimdWidth);
+        uint32_t const widthStart = std::max<uint32_t>(1u, widthLimit);
         uint32_t const warpSize = std::max<uint32_t>(1u, warpSizeIn);
         uint32_t const maxThreadsPerBlock = std::max<uint32_t>(1u, maxThreadsPerBlockIn);
 

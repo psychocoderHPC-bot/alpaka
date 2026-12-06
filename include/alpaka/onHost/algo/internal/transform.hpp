@@ -153,6 +153,7 @@ namespace alpaka::onHost::internal
             totalElementCount(extentMd),
             static_cast<uint64_t>(numSm),
             frameFactor);
+        constexpr uint32_t maxSimdWidth = transformMaxSelectedSimdWidth<std::decay_t<DeviceKindType>>(fullSimdWidth);
 
         TransformTuning tuning{};
 #if defined(ALPAKA_TRANSFORM_TUNING)
@@ -169,7 +170,8 @@ namespace alpaka::onHost::internal
             frameFactor,
             pipelineCount,
             tuning,
-            scheduleFrameFactor);
+            scheduleFrameFactor,
+            maxSimdWidth);
 
         auto const& c = plan.candidates[plan.selected];
         auto const frameSpec = onHost::FrameSpec{plan.numFrames, plan.frameExtents, exec};
