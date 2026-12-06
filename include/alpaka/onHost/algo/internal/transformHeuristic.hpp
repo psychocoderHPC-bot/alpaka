@@ -731,7 +731,6 @@ namespace alpaka::onHost::internal
                 if(duplicate)
                     continue;
 
-                ALPAKA_ASSERT(plan.numCandidates < transformMaxCandidates);
                 if(plan.numCandidates >= transformMaxCandidates)
                     break;
 
