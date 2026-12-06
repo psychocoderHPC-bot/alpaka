@@ -340,6 +340,7 @@ namespace alpaka::onHost::internal
             return selectionFactor;
         else if constexpr(std::is_same_v<T_DeviceKind, alpaka::deviceKind::IntelGpu>)
         {
+            static_cast<void>(selectionFactor);
             /* Intel GPUs reach their best block shape with many small blocks, but the extent must stay large
              * enough while the grid is small. Start at a factor of four and double it per doubling of the work
              * above 8192 elements, capped at 32. On the Arc A770 this keeps a frame extent near 64: n=8192..12288
@@ -350,7 +351,10 @@ namespace alpaka::onHost::internal
             return std::min<uint64_t>(32u, saturatingMul(4u, steps));
         }
         else
+        {
+            static_cast<void>(selectionFactor);
             return 4u;
+        }
 #endif
     }
 
