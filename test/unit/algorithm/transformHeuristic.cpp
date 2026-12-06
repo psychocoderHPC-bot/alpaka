@@ -155,10 +155,10 @@ TEST_CASE("transform candidate enumeration covers width one and every dispatch b
             if(width == 1u)
                 break;
         }
-        CHECK(plan.candidates.size() == static_cast<std::size_t>(widthCount) * ladder.size);
+        CHECK(plan.numCandidates == static_cast<std::size_t>(widthCount) * ladder.size);
 
         bool hasWidthOne = false;
-        for(auto const& candidate : plan.candidates)
+        for(auto const& candidate : plan.candidatesView())
         {
             CHECK(candidate.elementsPerThread == candidate.simdWidth * candidate.numPipelines);
             CHECK(candidate.concurrencyBytes == candidate.simdWidth * T_typeSize * candidate.numPipelines);
@@ -237,15 +237,15 @@ TEST_CASE("transform target arithmetic saturates on overflow", "[transform][heur
     auto const plan = planFor(Vec1u{8192u}, 8u, 4u, 1u, 1000u, 1024u, max, 4u);
     CHECK(plan.targetFrames == max);
     CHECK(plan.saturationTarget == (uint64_t{1u} << 63u));
-    CHECK_FALSE(plan.candidates.empty());
+    CHECK_FALSE((plan.numCandidates == 0u));
 }
 
 TEST_CASE("transform handles large N-D extents without wrapping", "[transform][heuristic]")
 {
     Vec3u64 const extent{40000u, 40000u, 40000u};
     auto const plan = planFor(extent, 8u, 4u, 32u, 80u, 1024u, 8u, 4u);
-    REQUIRE_FALSE(plan.candidates.empty());
-    for(auto const& candidate : plan.candidates)
+    REQUIRE_FALSE((plan.numCandidates == 0u));
+    for(auto const& candidate : plan.candidatesView())
         CHECK(candidate.totalFrames > 0u);
 }
 
@@ -268,7 +268,7 @@ TEST_CASE("transform tuning overrides restrict the candidate scan", "[transform]
     heuristic::TransformTuning bogus{};
     bogus.forcePipes = 7u;
     auto const fallback = planFor(Vec1u{262144u}, 8u, 4u, 32u, 80u, 1024u, 8u, 4u, bogus);
-    CHECK(fallback.selected < fallback.candidates.size());
+    CHECK(fallback.selected < fallback.numCandidates);
 }
 
 TEST_CASE("transform saturation boundary includes the target exactly", "[transform][heuristic]")
@@ -280,7 +280,7 @@ TEST_CASE("transform saturation boundary includes the target exactly", "[transfo
     CHECK(plan.saturationTarget == 8u);
 
     bool foundBoundary = false;
-    for(auto const& candidate : plan.candidates)
+    for(auto const& candidate : plan.candidatesView())
     {
         CHECK(candidate.saturates == (candidate.totalFrames >= plan.saturationTarget));
         if(candidate.totalFrames == plan.saturationTarget)
@@ -298,8 +298,8 @@ TEST_CASE("transform non power of two multiprocessor counts reach saturation", "
     {
         CAPTURE(multiProcessorCount);
         auto const plan = planFor(Vec1u{262144u}, 8u, 4u, 32u, multiProcessorCount, 1024u, 16u, 4u);
-        REQUIRE_FALSE(plan.candidates.empty());
-        CHECK(plan.selected < plan.candidates.size());
+        REQUIRE_FALSE((plan.numCandidates == 0u));
+        CHECK(plan.selected < plan.numCandidates);
         CHECK(plan.saturationTarget == heuristic::largestPowerOfTwo(plan.targetFrames));
 
         auto const& candidate = plan.candidates[plan.selected];
@@ -338,7 +338,7 @@ TEST_CASE("transform selection is deterministic", "[transform][heuristic]")
         auto const plan = planFor(Vec3u{93u, 7u, 4111u}, 8u, 4u, 32u, 80u, 1024u, 8u, 4u);
         CHECK(plan.selected == first.selected);
         CHECK(
-            heuristic::selectTransformCandidate(plan.candidates)
-            == heuristic::selectTransformCandidate(plan.candidates));
+            heuristic::selectTransformCandidate(plan.candidatesView())
+            == heuristic::selectTransformCandidate(plan.candidatesView()));
     }
 }

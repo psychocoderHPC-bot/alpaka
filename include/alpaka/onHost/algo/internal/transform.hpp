@@ -26,7 +26,6 @@
 #include <cstdint>
 #include <sstream>
 #include <utility>
-#include <vector>
 
 namespace alpaka::onHost::internal
 {
@@ -167,7 +166,7 @@ namespace alpaka::onHost::internal
             tuning);
 
         auto const& c = plan.candidates[plan.selected];
-        auto const frameSpec = onHost::FrameSpec{c.numFrames, c.frameExtents, exec};
+        auto const frameSpec = onHost::FrameSpec{plan.numFrames, plan.frameExtents, exec};
         static_assert(
             std::same_as<typename ALPAKA_TYPEOF(frameSpec)::index_type, alpaka::GetValueType_t<ExtentVecType>>,
             "transform framespec index type must match the extent index type");
@@ -178,7 +177,7 @@ namespace alpaka::onHost::internal
             {
                 std::stringstream ss;
                 ss << "transform{ extents=" << extentMd << ", value_type=" << onHost::demangledName<DataType>()
-                   << ", frames=" << c.numFrames << ", frameExtents=" << c.frameExtents
+                   << ", frames=" << plan.numFrames << ", frameExtents=" << plan.frameExtents
                    << ", simdWidth=" << c.simdWidth << ", numPipelines=" << c.numPipelines
                    << ", concurrencyBytes=" << c.concurrencyBytes << " }";
                 return ss.str();

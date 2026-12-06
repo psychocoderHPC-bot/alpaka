@@ -14,8 +14,8 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <type_traits>
-#include <vector>
 
 #if defined(ALPAKA_TRANSFORM_TUNING)
 #    include <cstdlib>
@@ -30,6 +30,17 @@ namespace alpaka::onHost::internal
      */
     inline constexpr uint32_t transformMaxPipelines = 64u;
     inline constexpr std::size_t transformMaxPipeLadderLength = 40u;
+
+    /** Compile-time bounds for the candidate scan.
+     *
+     * The width ladder has at most one rung per bit of the SIMD element count, the pipeline ladder at most one rung
+     * per supported power of two. Both bounds are compile-time constants, so the scan uses a fixed array instead of
+     * a heap allocation in the per-call planning path.
+     */
+    inline constexpr std::size_t transformMaxWidthRungs = 16u;
+    inline constexpr std::size_t transformMaxPipelineRungs = 8u;
+    inline constexpr std::size_t transformMaxCandidates = transformMaxWidthRungs * transformMaxPipelineRungs;
+    static_assert(transformMaxPipelineRungs <= transformMaxPipeLadderLength);
 
     /** Clamp a backend pipeline count into the supported ladder range. */
     constexpr uint32_t clampTransformPipelines(uint32_t availablePipelines)
@@ -298,24 +309,30 @@ namespace alpaka::onHost::internal
     template<typename T_ExtentVec>
     struct TransformCandidate
     {
-        uint32_t simdWidth{};
-        uint32_t numPipelines{};
-        uint32_t elementsPerThread{};
-        uint32_t concurrencyBytes{};
-        uint64_t totalFrames{};
-        bool saturates{};
-        T_ExtentVec frameExtents{};
-        T_ExtentVec numFrames{};
+        uint32_t simdWidth;
+        uint32_t numPipelines;
+        uint32_t elementsPerThread;
+        uint32_t concurrencyBytes;
+        uint64_t totalFrames;
+        bool saturates;
     };
 
     /** Complete candidate scan and the selected candidate. */
     template<typename T_ExtentVec>
     struct TransformPlan
     {
-        std::vector<TransformCandidate<T_ExtentVec>> candidates{};
+        std::array<TransformCandidate<T_ExtentVec>, transformMaxCandidates> candidates;
+        std::size_t numCandidates{};
         std::size_t selected{};
         uint64_t targetFrames{};
         uint64_t saturationTarget{};
+        T_ExtentVec frameExtents = T_ExtentVec::fill(0);
+        T_ExtentVec numFrames = T_ExtentVec::fill(0);
+
+        std::span<TransformCandidate<T_ExtentVec> const> candidatesView() const
+        {
+            return {candidates.data(), numCandidates};
+        }
     };
 
     /** Generic preference order for two transform candidates.
@@ -363,7 +380,7 @@ namespace alpaka::onHost::internal
      */
     template<typename T_ExtentVec>
     inline std::size_t selectTransformCandidate(
-        std::vector<TransformCandidate<T_ExtentVec>> const& candidates,
+        std::span<TransformCandidate<T_ExtentVec> const> candidates,
         TransformTuning const& tuning = {})
     {
         ALPAKA_ASSERT(!candidates.empty());
@@ -417,7 +434,7 @@ namespace alpaka::onHost::internal
         uint32_t availablePipelines,
         TransformTuning const& tuning = {})
     {
-        TransformPlan<T_ExtentVec> plan{};
+        TransformPlan<T_ExtentVec> plan;
 
         uint64_t factor = tuning.frameFactor.value_or(frameFactor);
         if(factor == 0u)
@@ -445,22 +462,34 @@ namespace alpaka::onHost::internal
                     maxThreadsPerBlock);
                 uint64_t const totalFrames = totalFrameCount(schedule.numFrames);
 
-                plan.candidates.push_back(
-                    TransformCandidate<T_ExtentVec>{
-                        width,
-                        numPipelines,
-                        static_cast<uint32_t>(elementsPerThread),
-                        static_cast<uint32_t>(static_cast<uint64_t>(width) * typeSize * numPipelines),
-                        totalFrames,
-                        totalFrames >= plan.saturationTarget,
-                        schedule.frameExtents,
-                        schedule.numFrames});
+                ALPAKA_ASSERT(plan.numCandidates < transformMaxCandidates);
+                if(plan.numCandidates >= transformMaxCandidates)
+                    break;
+                plan.candidates[plan.numCandidates++] = TransformCandidate<T_ExtentVec>{
+                    width,
+                    numPipelines,
+                    static_cast<uint32_t>(elementsPerThread),
+                    static_cast<uint32_t>(static_cast<uint64_t>(width) * typeSize * numPipelines),
+                    totalFrames,
+                    totalFrames >= plan.saturationTarget};
             }
             if(width == 1u)
                 break;
         }
 
-        plan.selected = selectTransformCandidate(plan.candidates, tuning);
+        plan.selected = selectTransformCandidate(plan.candidatesView(), tuning);
+
+        /* Only the selected candidate needs its frame schedule. Recompute it once instead of storing a schedule in
+         * every candidate. */
+        auto const& selectedCandidate = plan.candidates[plan.selected];
+        auto const selectedSchedule = computeSimdFrameSchedule(
+            extentMd,
+            selectedCandidate.elementsPerThread,
+            warpSize,
+            plan.targetFrames,
+            maxThreadsPerBlock);
+        plan.frameExtents = selectedSchedule.frameExtents;
+        plan.numFrames = selectedSchedule.numFrames;
         return plan;
     }
 } // namespace alpaka::onHost::internal
