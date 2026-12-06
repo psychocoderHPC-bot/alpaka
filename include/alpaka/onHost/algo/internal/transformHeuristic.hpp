@@ -240,9 +240,7 @@ namespace alpaka::onHost::internal
 #if defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
         return static_cast<uint64_t>(ALPAKA_TRANSFORM_FRAME_FACTOR);
 #else
-        if constexpr(
-            std::is_same_v<T_DeviceKind, alpaka::deviceKind::Cpu>
-            || std::is_same_v<T_DeviceKind, alpaka::deviceKind::NumaCpu>)
+        if constexpr(transformIsCpuKind<T_DeviceKind>())
             return (simdBytes >= 64u || simdBytes <= 16u) ? 16u : 1u;
         else
             return 16u;
