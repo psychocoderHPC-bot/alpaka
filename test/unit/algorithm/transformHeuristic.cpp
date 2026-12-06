@@ -341,10 +341,47 @@ TEST_CASE("CPU instantiation budget excludes four-pipeline kernels", "[transform
     CHECK(std::find(bytes.begin(), bytes.end(), 256u) == bytes.end());
     CHECK(std::find(bytes.begin(), bytes.end(), 128u) != bytes.end());
 
-    auto const flat = planFor(Vec1u{16'777'216u}, 16u, 4u, 1u, 144u, 1024u, 64u, 4u);
-    CHECK(flat.candidates[flat.selected].numPipelines <= 2u);
-    auto const box = planFor(Vec3u{512u, 512u, 64u}, 16u, 4u, 1u, 144u, 1024u, 64u, 4u);
-    CHECK(box.candidates[box.selected].numPipelines <= 2u);
+    auto const checkBudget = [&]<uint32_t T_width, uint32_t T_typeSize>()
+    {
+        INFO("width=" << T_width << " typeSize=" << T_typeSize);
+        auto const emitted = collectBytes(typename heuristic::MakeConcurrencyBytes<T_width, T_typeSize, 2u>::type{});
+        bool ok = true;
+        auto const checkPlan = [&](auto const& extent, uint64_t factor)
+        {
+            auto const plan = planFor(extent, T_width, T_typeSize, 1u, 64u, 1024u, factor, 4u);
+            auto const& candidate = plan.candidates[plan.selected];
+            ok = ok && candidate.numPipelines <= 2u
+                 && std::find(emitted.begin(), emitted.end(), candidate.concurrencyBytes) != emitted.end();
+        };
+        for(uint64_t factor : {1ull, 4ull, 16ull, 64ull})
+        {
+            checkPlan(Vec1u{2048u}, factor);
+            checkPlan(Vec1u{65536u}, factor);
+            checkPlan(Vec3u{512u, 512u, 64u}, factor);
+            checkPlan(Vec3u{2u, 2u, 64u}, factor);
+        }
+        CHECK(ok);
+    };
+    checkBudget.template operator()<16u, 1u>();
+    checkBudget.template operator()<16u, 2u>();
+    checkBudget.template operator()<16u, 4u>();
+    checkBudget.template operator()<16u, 8u>();
+    checkBudget.template operator()<8u, 1u>();
+    checkBudget.template operator()<8u, 2u>();
+    checkBudget.template operator()<8u, 4u>();
+    checkBudget.template operator()<8u, 8u>();
+    checkBudget.template operator()<4u, 1u>();
+    checkBudget.template operator()<4u, 2u>();
+    checkBudget.template operator()<4u, 4u>();
+    checkBudget.template operator()<4u, 8u>();
+    checkBudget.template operator()<2u, 1u>();
+    checkBudget.template operator()<2u, 2u>();
+    checkBudget.template operator()<2u, 4u>();
+    checkBudget.template operator()<2u, 8u>();
+    checkBudget.template operator()<1u, 1u>();
+    checkBudget.template operator()<1u, 2u>();
+    checkBudget.template operator()<1u, 4u>();
+    checkBudget.template operator()<1u, 8u>();
 }
 
 TEST_CASE("transform selection prefers the widest saturating configuration", "[transform][heuristic]")
