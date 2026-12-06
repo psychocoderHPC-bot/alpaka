@@ -93,8 +93,7 @@ TEST_CASE("transform pipeline clamp keeps the ladder range", "[transform][heuris
     STATIC_REQUIRE(heuristic::clampTransformPipelines(1u) == 1u);
     STATIC_REQUIRE(heuristic::clampTransformPipelines(65u) == heuristic::transformMaxPipelines);
     STATIC_REQUIRE(
-        heuristic::clampTransformPipelines(std::numeric_limits<uint32_t>::max())
-        == heuristic::transformMaxPipelines);
+        heuristic::clampTransformPipelines(std::numeric_limits<uint32_t>::max()) == heuristic::transformMaxPipelines);
     CHECK(heuristic::transformMaxPipelines == 64u);
 }
 
@@ -161,7 +160,7 @@ TEST_CASE("transform selection prefers the widest saturating configuration", "[t
     auto const& gpuCandidate = gpu.candidates[gpu.selected];
     CHECK(gpuCandidate.saturates);
     CHECK(gpuCandidate.simdWidth == 4u);
-    CHECK(gpuCandidate.numPipelines == 2u);
+    CHECK(gpuCandidate.numPipelines == 1u);
     CHECK(gpuCandidate.totalFrames >= gpu.saturationTarget);
 
     // CPU-like device: warp 1, eight cores, factor 1. One frame per core is reachable.
@@ -171,7 +170,7 @@ TEST_CASE("transform selection prefers the widest saturating configuration", "[t
     auto const& cpuCandidate = cpu.candidates[cpu.selected];
     CHECK(cpuCandidate.saturates);
     CHECK(cpuCandidate.simdWidth == 8u);
-    CHECK(cpuCandidate.numPipelines == 4u);
+    CHECK(cpuCandidate.numPipelines == 1u);
     CHECK(cpuCandidate.totalFrames >= cpu.saturationTarget);
 }
 
@@ -288,10 +287,7 @@ TEST_CASE("transform production default selects a deterministic GPU configuratio
 {
     // GH200-like property vector with the production frame factor for GPU-like devices.
     auto const factor = heuristic::transformFrameFactor<deviceKind::NvidiaGpu>();
-    auto const makePlan = [&]
-    {
-        return planFor(Vec1u{262144u}, 4u, 4u, 32u, 132u, 1024u, factor, 2u);
-    };
+    auto const makePlan = [&] { return planFor(Vec1u{262144u}, 4u, 4u, 32u, 132u, 1024u, factor, 2u); };
 
     auto const plan = makePlan();
     CHECK(plan.targetFrames == heuristic::saturatingMul(factor, 132u));

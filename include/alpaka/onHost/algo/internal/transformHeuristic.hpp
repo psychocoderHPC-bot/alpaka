@@ -273,10 +273,11 @@ namespace alpaka::onHost::internal
 
     /** Generic preference order for two transform candidates.
      *
-     * A saturating candidate always wins. Among saturating candidates the wider SIMD width wins, then the larger
-     * pipeline count (more instruction-level parallelism while the frame target is still met). If nothing
-     * saturates, the candidate with the smallest elements per thread wins, with the SIMD width one as the final
-     * tie-breaker. There are no vendor-specific branches.
+     * A saturating candidate always wins. Among saturating candidates the wider SIMD width wins, then the smaller
+     * pipeline count. Fewer pipelines mean fewer elements per thread and therefore more independent frames, which
+     * preserves the parallelism of the previous heuristic. The wider pipeline ladder stays available for the tuning
+     * scan but is not preferred by default. If nothing saturates, the candidate with the smallest elements per
+     * thread wins, with the SIMD width one as the final tie-breaker. There are no vendor-specific branches.
      */
     template<typename T_ExtentVec>
     constexpr bool preferTransformCandidate(
@@ -289,7 +290,7 @@ namespace alpaka::onHost::internal
         {
             if(lhs.simdWidth != rhs.simdWidth)
                 return lhs.simdWidth > rhs.simdWidth;
-            return lhs.numPipelines > rhs.numPipelines;
+            return lhs.numPipelines < rhs.numPipelines;
         }
         if(lhs.elementsPerThread != rhs.elementsPerThread)
             return lhs.elementsPerThread < rhs.elementsPerThread;
