@@ -237,10 +237,11 @@ namespace alpaka::onHost::internal
 
     /** Frame factor for a concrete problem.
      *
-     * The AVX-512 CPU target only pays off once the problem is large enough to amortize the extra frames. The
-     * threshold scales with the scheduling-unit count so a medium Xeon problem uses the high target while a wider
-     * host waits longer; below max(1024, 64*MP) elements the extra frames add overhead. GPU-like devices always use
-     * their compile-time factor.
+     * AVX2-sized CPU vectors keep one frame per scheduling unit at every size. AVX-512-sized CPU vectors start at
+     * one frame for small problems and then scale the target with the work per core: one doubling per doubling of
+     * `totalElements / (8 * MP)`, clamped to four and 32. Below 2048 elements the extra frames only add overhead.
+     * On the 28-core Xeon W-2175 this picks 8 at n=2048, 16 at n=4096, and 32 from n=8192; on the 48-core Gold
+     * 6136 it picks 4, 8, and 16 at the same sizes. GPU-like devices always use their compile-time factor.
      */
     template<typename T_DeviceKind>
     constexpr uint64_t transformFrameFactorForExtent(
@@ -248,8 +249,6 @@ namespace alpaka::onHost::internal
         uint64_t totalElements,
         uint64_t multiProcessorCount)
     {
-        static_cast<void>(totalElements);
-        static_cast<void>(multiProcessorCount);
         uint64_t const factor = transformFrameFactor<T_DeviceKind>(simdBytes);
 #if defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
         return factor;
@@ -258,9 +257,12 @@ namespace alpaka::onHost::internal
                                    || std::is_same_v<T_DeviceKind, alpaka::deviceKind::NumaCpu>;
         if constexpr(isCpuKind)
         {
-            uint64_t const minElements = std::max<uint64_t>(1024u, saturatingMul(64u, multiProcessorCount));
-            if(factor > 1u && totalElements < minElements)
+            if(factor <= 1u || totalElements < 2048u)
                 return 1u;
+            uint64_t const workPerCore
+                = totalElements / std::max<uint64_t>(1u, saturatingMul(8u, multiProcessorCount));
+            uint64_t const scaled = largestPowerOfTwo(std::max<uint64_t>(1u, workPerCore));
+            return std::clamp<uint64_t>(scaled, 4u, 32u);
         }
         return factor;
 #endif

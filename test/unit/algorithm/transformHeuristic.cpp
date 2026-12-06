@@ -92,18 +92,27 @@ TEST_CASE("transform frame factor is compile-time device kind based", "[transfor
 TEST_CASE("transform AVX-512 CPU factor is guarded by problem size", "[transform][heuristic]")
 {
 #if !defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
-    // AVX2 CPU vectors never use the high target.
+    // AVX2 CPU vectors never use a high target.
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(32u, 65536u, 28u) == 1u);
-    // AVX-512 CPU vectors need at least max(1024, 64*MP) elements.
+    // AVX-512 CPU vectors keep one frame below 2048 elements.
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 512u, 28u) == 1u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 1024u, 28u) == 1u);
-    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 1791u, 28u) == 1u);
-    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 1792u, 28u) == 16u);
-    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 2048u, 28u) == 16u);
-    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 2048u, 48u) == 1u);
-    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 3072u, 48u) == 16u);
-    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 32767u, 512u) == 1u);
-    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 32768u, 512u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 1792u, 28u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 2047u, 28u) == 1u);
+    // 28-core Xeon W-2175: 2048/224 -> 8, 4096/224 -> 16, 8192/224 -> 32.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 2048u, 28u) == 8u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 4096u, 28u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 8192u, 28u) == 32u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 65536u, 28u) == 32u);
+    // 48-core Gold 6136: 2048/384 -> 4, 4096/384 -> 8, 8192/384 -> 16, 16384/384 -> 32.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 2048u, 48u) == 4u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 3072u, 48u) == 8u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 4096u, 48u) == 8u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 8192u, 48u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 16384u, 48u) == 32u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 65536u, 48u) == 32u);
+    // NumaCpu follows the same rule.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::NumaCpu>(64u, 4096u, 28u) == 16u);
     // GPUs ignore the work guard.
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::NvidiaGpu>(32u, 256u, 80u) == 16u);
 #endif
