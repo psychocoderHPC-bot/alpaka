@@ -528,8 +528,23 @@ TEST_CASE("transform raises elements per thread only while frames stay wide", "[
 TEST_CASE("transform Intel GPU schedule factor uses small blocks", "[transform][heuristic]")
 {
 #if !defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
+    // The Intel schedule factor doubles per doubling of the work above 8192 elements, capped at 32.
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 1024u, 32u, 16u) == 4u);
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 8192u, 32u, 16u) == 4u);
+    STATIC_REQUIRE(
+        heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 12288u, 32u, 16u) == 4u);
+    STATIC_REQUIRE(
+        heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 16384u, 32u, 16u) == 8u);
+    STATIC_REQUIRE(
+        heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 24576u, 32u, 16u) == 8u);
+    STATIC_REQUIRE(
+        heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 32768u, 32u, 16u) == 16u);
+    STATIC_REQUIRE(
+        heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 49152u, 32u, 16u) == 16u);
     STATIC_REQUIRE(
         heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 65536u, 32u, 16u) == 32u);
+    STATIC_REQUIRE(
+        heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32u, 262144u, 32u, 16u) == 32u);
     STATIC_REQUIRE(
         heuristic::transformScheduleFrameFactorForExtent<deviceKind::NvidiaGpu>(16u, 65536u, 80u, 16u) == 4u);
 #endif

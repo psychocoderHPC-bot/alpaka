@@ -290,10 +290,16 @@ namespace alpaka::onHost::internal
         if constexpr(isCpuKind)
             return selectionFactor;
         else if constexpr(std::is_same_v<T_DeviceKind, alpaka::deviceKind::IntelGpu>)
-            /* Intel GPUs reach their best block shape with many small blocks. A factor of four leaves the frame
-             * extent at the 512 cap; a factor of 32 shrinks it to a warp-sized block, which is 12% faster on the
-             * Arc A770 at n=65536 and unchanged at n=4096. */
-            return 32u;
+        {
+            /* Intel GPUs reach their best block shape with many small blocks, but the extent must stay large
+             * enough while the grid is small. Start at a factor of four and double it per doubling of the work
+             * above 8192 elements, capped at 32. On the Arc A770 this keeps a frame extent near 64: n=8192..12288
+             * use 4, n=16384..24576 use 8, n=32768..49152 use 16, and n=65536 uses 32. Each step is the measured
+             * best; a constant 32 regressed n=8192 by 15% and n=16384 by 13%. */
+            uint64_t const chunks = std::max<uint64_t>(1u, totalElements / 8192u);
+            uint64_t const steps = largestPowerOfTwo(chunks);
+            return std::min<uint64_t>(32u, saturatingMul(4u, steps));
+        }
         else
             return 4u;
 #endif
