@@ -137,8 +137,7 @@ namespace alpaka::onHost::internal
             ALPAKA_ASSERT(dispatched);
         };
 
-        constexpr bool isCpuKind = std::is_same_v<std::decay_t<DeviceKindType>, alpaka::deviceKind::Cpu>
-                                   || std::is_same_v<std::decay_t<DeviceKindType>, alpaka::deviceKind::NumaCpu>;
+        constexpr bool isCpuKind = transformIsCpuKind<DeviceKindType>();
         constexpr uint32_t availablePipelineCount
             = clampTransformPipelines(alpaka::getNumPipelines(ApiType{}, DeviceKindType{}));
         constexpr uint32_t pipelineCount = availablePipelineCount;

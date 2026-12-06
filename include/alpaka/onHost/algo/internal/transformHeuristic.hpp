@@ -56,6 +56,18 @@ namespace alpaka::onHost::internal
         return lhs * rhs;
     }
 
+    /** Whether a device kind is a CPU-like target.
+     *
+     * Kept in one place because both the frame factor and the transform dispatch depend on the same classification.
+     */
+    template<typename T_DeviceKind>
+    constexpr bool transformIsCpuKind()
+    {
+        using DeviceKind = std::decay_t<T_DeviceKind>;
+        return std::is_same_v<DeviceKind, alpaka::deviceKind::Cpu>
+               || std::is_same_v<DeviceKind, alpaka::deviceKind::NumaCpu>;
+    }
+
     /** Largest power of two that is not larger than @p value, at least one. */
     constexpr uint64_t largestPowerOfTwo(uint64_t value)
     {
@@ -178,7 +190,9 @@ namespace alpaka::onHost::internal
     {
     private:
         /* The last emitted rung is either the available count itself (a power of two) or the previous power of two
-         * that is smaller than the available count. Only the latter case still needs the available value. */
+         * that is smaller than the available count. Only the latter case still needs the available value.
+         * At this terminal call T_pipe == 2 * T_availablePipelines; both are powers of two after
+         * clampTransformPipelines(), so the division recovers the available count exactly. */
         static constexpr bool terminalAlreadyEmitted = (T_pipe / 2u == T_availablePipelines);
         using accumulated = std::conditional_t<
             terminalAlreadyEmitted,
@@ -267,9 +281,7 @@ namespace alpaka::onHost::internal
 #if defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
         return factor;
 #else
-        constexpr bool isCpuKind = std::is_same_v<T_DeviceKind, alpaka::deviceKind::Cpu>
-                                   || std::is_same_v<T_DeviceKind, alpaka::deviceKind::NumaCpu>;
-        if constexpr(isCpuKind)
+        if constexpr(transformIsCpuKind<T_DeviceKind>())
         {
             if(factor <= 1u || totalElements < 2048u)
                 return 1u;
@@ -308,9 +320,7 @@ namespace alpaka::onHost::internal
 #if defined(ALPAKA_TRANSFORM_FRAME_FACTOR)
         return selectionFactor;
 #else
-        constexpr bool isCpuKind = std::is_same_v<T_DeviceKind, alpaka::deviceKind::Cpu>
-                                   || std::is_same_v<T_DeviceKind, alpaka::deviceKind::NumaCpu>;
-        if constexpr(isCpuKind)
+        if constexpr(transformIsCpuKind<T_DeviceKind>())
             return selectionFactor;
         else if constexpr(std::is_same_v<T_DeviceKind, alpaka::deviceKind::IntelGpu>)
         {
