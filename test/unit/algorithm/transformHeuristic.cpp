@@ -683,6 +683,10 @@ TEST_CASE("transform preferred elements per thread follows device concurrency", 
     // The same rounding threshold at wave64: 96 CUs give 6144 (no round-up), 97 give 6208 (round-up to 4).
     CHECK(heuristic::transformPreferredElementsPerThread(64u, 96u) == 2u);
     CHECK(heuristic::transformPreferredElementsPerThread(64u, 97u) == 4u);
+    // The rounding threshold for result=4 is residentThreads > 12288 (4*3*2048/2). At warpSize 64,
+    // 192 CUs give exactly 12288 (no round-up), 193 give 12352 (round-up to 8).
+    CHECK(heuristic::transformPreferredElementsPerThread(64u, 192u) == 4u);
+    CHECK(heuristic::transformPreferredElementsPerThread(64u, 193u) == 8u);
     CHECK(heuristic::transformPreferredElementsPerThread(0u, 0u) == 1u);
 }
 
@@ -809,6 +813,27 @@ TEST_CASE("clampFrameExtentsToDeviceLimits caps numFrames at maxBlocksPerGrid", 
     {
         CHECK(plan.frameExtents[d] == 32u);
         CHECK(plan.numFrames[d] == 8u);
+    }
+}
+
+TEST_CASE("clampFrameExtentsToDeviceLimits caps numFrames at exactly maxBlocksPerGrid", "[transform][heuristic]")
+{
+    // The exact boundary where numFramesAfter == maxBlocksPerGrid.
+    // frameExtent 64, limit 32, split = 2, numFrames 1, maxBlocks 2.
+    // numFramesAfter = min(2, 1*2) = 2, exactly at the cap.
+    auto plan = heuristic::TransformPlan<Vec3u>{};
+    plan.frameExtents = Vec3u{64u, 64u, 64u};
+    plan.numFrames = Vec3u{1u, 1u, 1u};
+
+    Vec3u const maxThreads{32u, 32u, 32u};
+    Vec3u const maxBlocks{2u, 2u, 2u};
+
+    heuristic::clampFrameExtentsToDeviceLimits(plan, maxThreads, maxBlocks);
+
+    for(uint32_t d = 0u; d < 3u; ++d)
+    {
+        CHECK(plan.frameExtents[d] == 32u);
+        CHECK(plan.numFrames[d] == 2u);
     }
 }
 
