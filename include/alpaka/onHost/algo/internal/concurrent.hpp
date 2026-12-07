@@ -9,12 +9,14 @@
 #include "alpaka/functor.hpp"
 #include "alpaka/onAcc/Acc.hpp"
 #include "alpaka/onAcc/SimdAlgo.hpp"
+#include "alpaka/onHost/algo/internal/simdDispatch.hpp"
 #include "alpaka/onHost/interface.hpp"
 #include "alpaka/onHost/logger/logger.hpp"
 #include "alpaka/trait.hpp"
 
 namespace alpaka::onHost::internal
 {
+    template<uint32_t T_concurrencyBytes>
     struct SimdConcurrentKernel
     {
         ALPAKA_FN_ACC void operator()(
@@ -26,7 +28,7 @@ namespace alpaka::onHost::internal
             Vec const extentMd = extents;
             auto simdGrid = onAcc::SimdAlgo{onAcc::worker::threadsInGrid};
 
-            return simdGrid.concurrent(
+            return simdGrid.template concurrent<T_concurrencyBytes>(
                 acc,
                 extentMd,
                 [&func](auto const& acc, auto&&... in)
@@ -49,7 +51,8 @@ namespace alpaka::onHost::internal
         alpaka::concepts::IDataSource auto&&... in)
     {
         Vec const extentMd = extents;
-        auto frameSpec = getSimdFrameSpec<T_DataType>(queue.getDevice(), exec, extentMd);
+        auto const device = queue.getDevice();
+        auto const plan = makeSimdKernelPlan<T_DataType>(device, exec, extentMd, SimdPlanOptions{});
 
         ALPAKA_LOG_INFO(
             onHost::logger::memory,
@@ -57,12 +60,25 @@ namespace alpaka::onHost::internal
             {
                 std::stringstream ss;
                 ss << "concurrent{ extents=" << extentMd << ", value_type=" << onHost::demangledName<T_DataType>()
-                   << ", " << frameSpec << ", fn=" << onHost::demangledName(fn) << " }";
+                   << ", frames=" << plan.frameSpec.getNumFrames()
+                   << ", frameExtents=" << plan.frameSpec.getFrameExtents() << ", simdWidth=" << plan.simdWidth
+                   << ", numPipelines=" << plan.numPipelines << ", concurrencyBytes=" << plan.concurrencyBytes
+                   << ", fn=" << onHost::demangledName(fn) << " }";
                 return ss.str();
             });
 
-        queue.enqueue(
-            frameSpec,
-            KernelBundle{SimdConcurrentKernel{}, extentMd, ALPAKA_FORWARD(fn), ALPAKA_FORWARD(in)...});
+        dispatchSimdKernel<T_DataType>(
+            device,
+            plan,
+            [&]<uint32_t T_concurrencyBytes>(auto const& selectedPlan)
+            {
+                queue.enqueue(
+                    selectedPlan.frameSpec,
+                    KernelBundle{
+                        SimdConcurrentKernel<T_concurrencyBytes>{},
+                        extentMd,
+                        ALPAKA_FORWARD(fn),
+                        ALPAKA_FORWARD(in)...});
+            });
     }
 } // namespace alpaka::onHost::internal
