@@ -60,15 +60,12 @@ namespace alpaka::onHost::internal
         return rungs;
     }
 
-    /* The widest SIMD width the dispatch can instantiate is 32 (AVX-512 float). At that width the ladder has
-     * 6 rungs (32, 16, 8, 4, 2, 1) and the pipeline ladder has at most 8, giving 48 candidates. The fixed
-     * array holds 128, so the scan can never overflow.
-     *
-     * The second assert generalizes the bound: for any SIMD width, the rung count times the pipeline ladder
-     * must fit in the array. At the maximum supported width (transformMaxPipelines = 64, 7 rungs) the product
-     * is 56, still below 128. A future width of 4096 (13 rungs) would give 104, and 8192 (14 rungs) would
-     * give 112, both still below 128; 16384 (15 rungs) would give 120, and 32768 (16 rungs) would hit the
-     * limit. The static_assert catches any such change at compile time.
+    /* The candidate scan visits one rung per power-of-two width from fullSimdWidth down to 1, times one rung
+     * per pipeline ladder entry. The product must fit in the fixed array. The widest SIMD width the dispatch
+     * can instantiate is 32 (AVX-512 float): 6 rungs x 8 pipelines = 48 candidates, below the 128 array.
+     * The second assert generalizes the bound to the maximum supported width (transformMaxPipelines = 64,
+     * 7 rungs x 8 = 56). A future width of 32768 (16 rungs x 8 = 128) would hit the limit; the assert
+     * catches any such change at compile time.
      */
     static_assert(maxSimdWidthRungs(32u) * transformMaxPipelineRungs <= transformMaxCandidates);
     static_assert(maxSimdWidthRungs(transformMaxPipelines) * transformMaxPipelineRungs <= transformMaxCandidates);
