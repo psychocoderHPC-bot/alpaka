@@ -584,7 +584,6 @@ namespace alpaka::onHost::internal
         std::span<TransformCandidate<T_ExtentVec> const> candidates,
         TransformTuning const& tuning = {})
     {
-        ALPAKA_ASSERT(!candidates.empty());
         if(candidates.empty())
             return 0u;
 
