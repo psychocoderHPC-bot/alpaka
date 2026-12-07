@@ -876,6 +876,41 @@ TEST_CASE("matchesTransformTuning enforces forced width and pipes", "[transform]
     CHECK(!heuristic::matchesTransformTuning(candidate, bothMismatch));
 }
 
+TEST_CASE("selectTransformCandidate falls back to the full scan for a mistyped override", "[transform][heuristic]")
+{
+    using C = heuristic::TransformCandidate<Vec1u>;
+
+    // A non-empty scan where the unrestricted best is unambiguous.
+    auto const plan = planFor(Vec1u{65536u}, 8u, 4u, 32u, 80u, 1024u, 8u, 4u);
+    auto const unrestricted = heuristic::selectTransformCandidate(plan.candidatesView());
+    REQUIRE(unrestricted < plan.numCandidates);
+
+    // A mistyped override that matches no candidate (width 5 is not a rung of the 8/4/2/1 ladder).
+    // The scan must fall back to the full candidate set and pick the same unrestricted best, so a
+    // mistyped experiment value cannot disable or distort dispatch.
+    heuristic::TransformTuning bogusWidth{};
+    bogusWidth.forceWidth = 5u;
+    auto const fallbackWidth = heuristic::selectTransformCandidate(plan.candidatesView(), bogusWidth);
+    CHECK(fallbackWidth == unrestricted);
+
+    // A mistyped pipe override that matches no candidate (7 is not a CPU pipe). Same fallback rule.
+    heuristic::TransformTuning bogusPipes{};
+    bogusPipes.forcePipes = 7u;
+    auto const fallbackPipes = heuristic::selectTransformCandidate(plan.candidatesView(), bogusPipes);
+    CHECK(fallbackPipes == unrestricted);
+
+    // A matching override selects within the restricted set, which is a subset, so it stays valid.
+    heuristic::TransformTuning matching{};
+    matching.forceWidth = plan.candidates[unrestricted].simdWidth;
+    matching.forcePipes = plan.candidates[unrestricted].numPipelines;
+    auto const matched = heuristic::selectTransformCandidate(plan.candidatesView(), matching);
+    CHECK(matched < plan.numCandidates);
+
+    // Empty scan: the guard returns the first index instead of dereferencing nothing.
+    std::span<C const> empty{};
+    CHECK(heuristic::selectTransformCandidate(empty) == 0u);
+}
+
 TEST_CASE("transform candidate scan works with 3D extents", "[transform][heuristic]")
 {
     // The production 3D transform uses 3D extents. The scan must produce valid
