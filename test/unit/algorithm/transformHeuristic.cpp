@@ -804,3 +804,20 @@ TEST_CASE("transform scan handles non-power-of-two SIMD widths", "[transform][he
     static_assert(
         heuristic::maxSimdWidthRungs(12u) * heuristic::transformMaxPipelineRungs <= heuristic::transformMaxCandidates);
 }
+
+TEST_CASE("forceWidth falls back to the full scan when no rung matches", "[transform][heuristic]")
+{
+    // The width ladder descends by halving from fullSimdWidth. A forceWidth that is not a rung of the
+    // ladder (e.g. 5 for a fullSimdWidth of 8, whose rungs are 8, 4, 2, 1) matches no candidate.
+    // The scan must fall back to the full candidate set and select a valid candidate.
+    heuristic::TransformTuning tuning{};
+    tuning.forceWidth = 5u;
+    auto const plan = planFor(Vec1u{65536u}, 8u, 4u, 32u, 80u, 1024u, 8u, 4u, tuning);
+    CHECK(plan.numCandidates > 0u);
+    auto const& selected = plan.candidates[plan.selected];
+    // The selected candidate must be a valid rung of the width ladder.
+    CHECK(selected.simdWidth <= 8u);
+    CHECK(selected.simdWidth >= 1u);
+    // Width 5 is not a rung, so it must not have been selected.
+    CHECK(selected.simdWidth != 5u);
+}
