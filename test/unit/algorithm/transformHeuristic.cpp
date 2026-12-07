@@ -911,3 +911,32 @@ TEST_CASE("transform candidate scan works with 3D extents", "[transform][heurist
         CHECK((fe & (fe - 1u)) == 0u);
     }
 }
+
+TEST_CASE("transform scan handles single-width and single-pipeline configurations", "[transform][heuristic]")
+{
+    // fullSimdWidth=1: the width ladder is just {1}. Every candidate must be width 1.
+    auto const narrow = planFor(Vec1u{65536u}, 1u, 4u, 32u, 80u, 1024u, 8u, 4u);
+    CHECK(narrow.numCandidates > 0u);
+    for(std::size_t i = 0u; i < narrow.numCandidates; ++i)
+        CHECK(narrow.candidates[i].simdWidth == 1u);
+    auto const& narrowSel = narrow.candidates[narrow.selected];
+    CHECK(narrowSel.simdWidth == 1u);
+    CHECK(narrowSel.numPipelines >= 1u);
+
+    // availablePipelines=1: the pipeline ladder is just {1}. Every candidate must be 1 pipeline.
+    auto const singlePipe = planFor(Vec1u{65536u}, 8u, 4u, 32u, 80u, 1024u, 8u, 1u);
+    CHECK(singlePipe.numCandidates > 0u);
+    for(std::size_t i = 0u; i < singlePipe.numCandidates; ++i)
+        CHECK(singlePipe.candidates[i].numPipelines == 1u);
+    auto const& pipeSel = singlePipe.candidates[singlePipe.selected];
+    CHECK(pipeSel.numPipelines == 1u);
+    CHECK(pipeSel.simdWidth <= 8u);
+
+    // Both at once: width 1 and one pipeline. The scan must still produce a valid plan.
+    auto const minimal = planFor(Vec1u{65536u}, 1u, 4u, 32u, 80u, 1024u, 8u, 1u);
+    CHECK(minimal.numCandidates > 0u);
+    auto const& minSel = minimal.candidates[minimal.selected];
+    CHECK(minSel.simdWidth == 1u);
+    CHECK(minSel.numPipelines == 1u);
+    CHECK(minSel.elementsPerThread == 1u);
+}
