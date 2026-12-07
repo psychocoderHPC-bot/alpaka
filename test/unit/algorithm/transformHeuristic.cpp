@@ -1047,3 +1047,73 @@ TEST_CASE("preferTransformCandidate orders candidates correctly", "[transform][h
     CHECK(heuristic::preferTransformCandidate(nonSatFewP, nonSatManyP));
     CHECK_FALSE(heuristic::preferTransformCandidate(nonSatManyP, nonSatFewP));
 }
+
+TEST_CASE("selectPreferredTransformCandidate raises elements per thread", "[transform][heuristic]")
+{
+    using C = heuristic::TransformCandidate<Vec1u>;
+
+    // Three candidates: 1, 2, and 4 elements per thread.
+    C c1{};
+    c1.simdWidth = 1u;
+    c1.numPipelines = 1u;
+    c1.elementsPerThread = 1u;
+    c1.totalFrames = 256u;
+    C c2{};
+    c2.simdWidth = 2u;
+    c2.numPipelines = 1u;
+    c2.elementsPerThread = 2u;
+    c2.totalFrames = 128u;
+    C c4{};
+    c4.simdWidth = 4u;
+    c4.numPipelines = 1u;
+    c4.elementsPerThread = 4u;
+    c4.totalFrames = 64u;
+    std::array<C, 3> candidates{c1, c2, c4};
+
+    // Preferred limit 4, min frames 64: raises from 1 to 4.
+    auto const sel1 = heuristic::selectPreferredTransformCandidate(std::span<C const>{candidates}, 0u, 4u, 64u);
+    CHECK(sel1.has_value());
+    CHECK(candidates[*sel1].elementsPerThread == 4u);
+
+    // Preferred limit 2, min frames 64: raises from 1 to 2.
+    auto const sel2 = heuristic::selectPreferredTransformCandidate(std::span<C const>{candidates}, 0u, 2u, 64u);
+    CHECK(sel2.has_value());
+    CHECK(candidates[*sel2].elementsPerThread == 2u);
+
+    // Preferred limit 4, min frames 128: 4 would leave 64 frames, below 128.
+    // 2 has 128 frames >= 128, so it raises to 2.
+    auto const sel3 = heuristic::selectPreferredTransformCandidate(std::span<C const>{candidates}, 0u, 4u, 128u);
+    CHECK(sel3.has_value());
+    CHECK(candidates[*sel3].elementsPerThread == 2u);
+
+    // Already at the best: current is c4, preferred 4, min frames 64.
+    // No candidate has more elements per thread, so no raise.
+    auto const sel4 = heuristic::selectPreferredTransformCandidate(std::span<C const>{candidates}, 2u, 4u, 64u);
+    CHECK_FALSE(sel4.has_value());
+
+    // Preferred limit 0: disabled, no raise.
+    auto const sel5 = heuristic::selectPreferredTransformCandidate(std::span<C const>{candidates}, 0u, 0u, 0u);
+    CHECK_FALSE(sel5.has_value());
+
+    // Fallback: preferred limit 4 fails (min frames 128), fallback limit 2, min frames 32.
+    // 2 has 128 frames >= 32, so the fallback raises to 2.
+    auto const sel6
+        = heuristic::selectPreferredTransformCandidate(std::span<C const>{candidates}, 0u, 4u, 128u, 2u, 32u);
+    CHECK(sel6.has_value());
+    CHECK(candidates[*sel6].elementsPerThread == 2u);
+
+    // Fallback disabled (limit 0): preferred 4 with min 128 still raises to 2.
+    auto const sel7
+        = heuristic::selectPreferredTransformCandidate(std::span<C const>{candidates}, 0u, 4u, 128u, 0u, 0u);
+    CHECK(sel7.has_value());
+    CHECK(candidates[*sel7].elementsPerThread == 2u);
+
+    // Empty candidates: no raise.
+    std::span<C const> empty{};
+    auto const sel8 = heuristic::selectPreferredTransformCandidate(empty, 0u, 4u, 64u);
+    CHECK_FALSE(sel8.has_value());
+
+    // Out-of-range current: no raise.
+    auto const sel9 = heuristic::selectPreferredTransformCandidate(std::span<C const>{candidates}, 99u, 4u, 64u);
+    CHECK_FALSE(sel9.has_value());
+}
