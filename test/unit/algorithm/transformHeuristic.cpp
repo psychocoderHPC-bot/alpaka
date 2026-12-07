@@ -122,6 +122,8 @@ TEST_CASE("transform CPU factor is guarded by problem size and SIMD width", "[tr
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 32768u, 72u) == 64u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 65536u, 72u) == 64u);
     // 14-core SSE host caps at 32: n/256 -> 8, 16, 32, 32, 32, 32.
+    // 2047/256 = 7, so the 2048-element guard is observable on the narrow path: one below, eight at.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 2047u, 14u) == 1u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 2048u, 14u) == 8u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 4096u, 14u) == 16u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 8192u, 14u) == 32u);
@@ -130,6 +132,10 @@ TEST_CASE("transform CPU factor is guarded by problem size and SIMD width", "[tr
     // The 32-scheduling-unit threshold is the exact boundary where the narrow-vector cap switches from 32 to 64.
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 32768u, 31u) == 32u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 32768u, 32u) == 64u);
+    // The 31/32 cap switch is independent of n: at 16384 elements, 31 units cap the scaled 64 to 32 and 32 units
+    // keep 64.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 16384u, 31u) == 32u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 16384u, 32u) == 64u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::NumaCpu>(16u, 65536u, 72u) == 64u);
     // AVX-512 CPU vectors keep one frame below 2048 elements.
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 512u, 28u) == 1u);
@@ -139,6 +145,9 @@ TEST_CASE("transform CPU factor is guarded by problem size and SIMD width", "[tr
     // 28-core Xeon W-2175: 2048/224 -> 8, 4096/224 -> 16, 8192/224 -> 32.
     // 32768/224 -> 128 and 65536/224 -> 256, capped at 64 from 32768 elements.
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 2048u, 28u) == 8u);
+    // The workPerCore power-of-two boundary at MP=28: 3360/224=15 -> 8, 3584/224=16 -> 16.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 3360u, 28u) == 8u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 3584u, 28u) == 16u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 4096u, 28u) == 16u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 8192u, 28u) == 32u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 16384u, 28u) == 32u);
@@ -170,6 +179,15 @@ TEST_CASE("transform CPU factor is guarded by problem size and SIMD width", "[tr
     // GPUs ignore the work guard.
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::NvidiaGpu>(32u, 256u, 80u) == 16u);
 #endif
+}
+
+TEST_CASE("transform CPU frame factor 64-byte clamp boundary at 384 elements per core", "[transform][heuristic]")
+{
+    // simdBytes=64, 48 cores -> 384 elements per workPerCore step (8*48).
+    // workPerCore 85 (32640 elements, below 32768) scales to 64 but the maxFactor cap is 32;
+    // workPerCore 86 (33024 elements, above 32768) scales to 64 and the cap allows it.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 32640u, 48u) == 32u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 33024u, 48u) == 64u);
 }
 
 TEST_CASE("transform pipeline ladder follows the available pipeline count", "[transform][heuristic]")
