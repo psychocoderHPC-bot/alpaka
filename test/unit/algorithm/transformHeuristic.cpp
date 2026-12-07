@@ -153,6 +153,9 @@ TEST_CASE("transform CPU factor is guarded by problem size and SIMD width", "[tr
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 4096u, 48u) == 8u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 8192u, 48u) == 16u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 16384u, 48u) == 32u);
+    // At 48 cores the 32768-element cap switch is observable: work per core is 85 at both
+    // 32767 and 32768 (scaled 64), so only the cap changes the result from 32 to 64.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 32767u, 48u) == 32u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 32768u, 48u) == 64u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 65536u, 48u) == 64u);
     // 144-thread Sapphire Rapids: work per core is one at n=2048, so the factor is one, not four.
@@ -758,6 +761,8 @@ TEST_CASE("transform Intel GPU schedule factor uses small blocks", "[transform][
     STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32767u, 16u) == 8u);
     STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32768u, 16u) == 16u);
     STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(49152u, 16u) == 16u);
+    // The 65536-element boundary is where the chunk count reaches 8 and the factor hits the 32 cap.
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(65535u, 16u) == 16u);
     STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(65536u, 16u) == 32u);
     STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(262144u, 16u) == 32u);
     STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::NvidiaGpu>(65536u, 16u) == 4u);
@@ -1248,4 +1253,29 @@ TEST_CASE("selectPreferredTransformCandidate raises elements per thread", "[tran
     // Out-of-range current: no raise.
     auto const sel9 = heuristic::selectPreferredTransformCandidate(std::span<C const>{candidates}, 99u, 4u, 64u);
     CHECK_FALSE(sel9.has_value());
+}
+
+TEST_CASE("makeTransformPipeLadder appends non-power-of-two available count", "[transform][heuristic]")
+{
+    // The ladder appends the available count as the final rung when it is not a power of two.
+    // 13 = 8 (last power of two) + 13 (appended). 7 = 4 (last power of two) + 7 (appended).
+    // 9 = 8 (last power of two) + 9 (appended). 10 = 8 (last power of two) + 10 (appended).
+    // 11 = 8 (last power of two) + 11 (appended). 12 = 8 (last power of two) + 12 (appended).
+    // 14 = 8 (last power of two) + 14 (appended). 15 = 8 (last power of two) + 15 (appended).
+    auto const checkLadder = [](uint32_t available, std::vector<uint32_t> const& expected)
+    {
+        auto const ladder = heuristic::makeTransformPipeLadder(available);
+        REQUIRE(ladder.size == static_cast<uint32_t>(expected.size()));
+        for(std::size_t i = 0u; i < expected.size(); ++i)
+            CHECK(ladder.values[i] == expected[i]);
+    };
+
+    checkLadder(7u, {1u, 2u, 4u, 7u});
+    checkLadder(9u, {1u, 2u, 4u, 8u, 9u});
+    checkLadder(10u, {1u, 2u, 4u, 8u, 10u});
+    checkLadder(11u, {1u, 2u, 4u, 8u, 11u});
+    checkLadder(12u, {1u, 2u, 4u, 8u, 12u});
+    checkLadder(13u, {1u, 2u, 4u, 8u, 13u});
+    checkLadder(14u, {1u, 2u, 4u, 8u, 14u});
+    checkLadder(15u, {1u, 2u, 4u, 8u, 15u});
 }
