@@ -28,7 +28,7 @@ namespace alpaka::onHost::internal
             Vec const extentMd = extents;
             auto simdGrid = onAcc::SimdAlgo{onAcc::worker::threadsInGrid};
 
-            return simdGrid.template concurrent<T_concurrencyBytes>(
+            simdGrid.template concurrent<T_concurrencyBytes>(
                 acc,
                 extentMd,
                 [&func](auto const& acc, auto&&... in)
@@ -39,6 +39,55 @@ namespace alpaka::onHost::internal
                     callFunctor(acc, func, ALPAKA_FORWARD(in)...);
                 },
                 ALPAKA_FORWARD(inputs)...);
+        }
+    };
+
+    template<
+        uint32_t T_concurrencyBytes,
+        typename T_Queue,
+        typename T_FrameSpec,
+        typename T_ExtentVec,
+        typename T_Fn,
+        typename... T_In>
+    inline void enqueueConcurrent(
+        T_Queue const& queue,
+        T_FrameSpec const& frameSpec,
+        T_ExtentVec const& extentMd,
+        T_Fn&& fn,
+        T_In&&... in)
+    {
+        queue.enqueue(
+            frameSpec,
+            KernelBundle{
+                SimdConcurrentKernel<T_concurrencyBytes>{},
+                extentMd,
+                ALPAKA_FORWARD(fn),
+                ALPAKA_FORWARD(in)...});
+    }
+
+    template<typename T_Sequence>
+    struct ConcurrentByteDispatch;
+
+    template<uint32_t... T_bytes>
+    struct ConcurrentByteDispatch<std::integer_sequence<uint32_t, T_bytes...>>
+    {
+        template<typename T_Queue, typename T_FrameSpec, typename T_ExtentVec, typename T_Fn, typename... T_In>
+        static void run(
+            uint32_t selected,
+            T_Queue const& queue,
+            T_FrameSpec const& frameSpec,
+            T_ExtentVec const& extentMd,
+            T_Fn&& fn,
+            T_In&&... in)
+        {
+            [[maybe_unused]] bool const dispatched
+                = ((selected == T_bytes
+                        ? (enqueueConcurrent<
+                               T_bytes>(queue, frameSpec, extentMd, ALPAKA_FORWARD(fn), ALPAKA_FORWARD(in)...),
+                           true)
+                        : false)
+                   || ...);
+            ALPAKA_ASSERT(dispatched);
         }
     };
 
@@ -67,18 +116,26 @@ namespace alpaka::onHost::internal
                 return ss.str();
             });
 
-        dispatchSimdKernel<T_DataType>(
-            device,
-            plan,
-            [&]<uint32_t T_concurrencyBytes>(auto const& selectedPlan)
-            {
-                queue.enqueue(
-                    selectedPlan.frameSpec,
-                    KernelBundle{
-                        SimdConcurrentKernel<T_concurrencyBytes>{},
-                        extentMd,
-                        ALPAKA_FORWARD(fn),
-                        ALPAKA_FORWARD(in)...});
-            });
+        using ApiType = ALPAKA_TYPEOF(alpaka::getApi(device));
+        using DeviceKindType = ALPAKA_TYPEOF(alpaka::getDeviceKind(device));
+        constexpr uint32_t fullSimdWidth = alpaka::getArchSimdWidth<T_DataType>(ApiType{}, DeviceKindType{});
+        constexpr uint32_t availablePipelineCount
+            = clampTransformPipelines(alpaka::getNumPipelines(ApiType{}, DeviceKindType{}));
+        constexpr bool isCpuKind = transformIsCpuKind<std::decay_t<DeviceKindType>>();
+        constexpr uint32_t instantiationPipelineCount
+            = isCpuKind ? std::min<uint32_t>(2u, availablePipelineCount) : availablePipelineCount;
+
+        using ConcurrencyBytes = typename MakeConcurrencyBytes<
+            fullSimdWidth,
+            static_cast<uint32_t>(sizeof(T_DataType)),
+            instantiationPipelineCount>::type;
+
+        ConcurrentByteDispatch<ConcurrencyBytes>::run(
+            plan.concurrencyBytes,
+            queue,
+            plan.frameSpec,
+            extentMd,
+            ALPAKA_FORWARD(fn),
+            ALPAKA_FORWARD(in)...);
     }
 } // namespace alpaka::onHost::internal

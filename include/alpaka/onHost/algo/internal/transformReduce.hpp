@@ -135,6 +135,64 @@ namespace alpaka::onHost::internal
         }
     };
 
+    template<
+        uint32_t T_concurrencyBytes,
+        typename T_Queue,
+        typename T_FrameSpec,
+        typename T_NumChunks,
+        typename T_ChunkExtents,
+        typename T_ExtentVec,
+        typename T_DataType,
+        typename T_Out,
+        typename T_ReduceFn,
+        typename T_TransformFn,
+        typename T_In0,
+        typename... T_In>
+    inline void enqueueTransformReduce(
+        T_Queue const& queue,
+        T_FrameSpec const& frameSpec,
+        T_NumChunks const& numChunks,
+        T_ChunkExtents const& chunkExtents,
+        T_ExtentVec const& extentMd,
+        uint32_t dynSharedMemBytes,
+        T_DataType const& neutralElement,
+        T_Out&& out,
+        T_ReduceFn&& reduceFn,
+        T_TransformFn&& transformFn,
+        T_In0&& in0,
+        T_In&&... in)
+    {
+        queue.enqueue(
+            frameSpec,
+            KernelBundle{
+                SimdTransformReduceKernel<T_concurrencyBytes>{dynSharedMemBytes},
+                numChunks,
+                chunkExtents,
+                extentMd,
+                neutralElement,
+                ALPAKA_FORWARD(out),
+                ALPAKA_FORWARD(reduceFn),
+                ALPAKA_FORWARD(transformFn),
+                ALPAKA_FORWARD(in0),
+                ALPAKA_FORWARD(in)...});
+    }
+
+    template<typename T_Sequence>
+    struct TransformReduceByteDispatch;
+
+    template<uint32_t... T_bytes>
+    struct TransformReduceByteDispatch<std::integer_sequence<uint32_t, T_bytes...>>
+    {
+        template<typename... T_Args>
+        static void run(uint32_t selected, T_Args&&... args)
+        {
+            [[maybe_unused]] bool const dispatched
+                = ((selected == T_bytes ? (enqueueTransformReduce<T_bytes>(ALPAKA_FORWARD(args)...), true) : false)
+                   || ...);
+            ALPAKA_ASSERT(dispatched);
+        }
+    };
+
     template<typename T_DataType>
     inline void transformReduce(
         auto const& queue,
@@ -184,25 +242,32 @@ namespace alpaka::onHost::internal
                 return ss.str();
             });
 
+        using ApiType = ALPAKA_TYPEOF(alpaka::getApi(device));
+        using DeviceKindType = ALPAKA_TYPEOF(alpaka::getDeviceKind(device));
+        constexpr uint32_t fullSimdWidth = alpaka::getArchSimdWidth<SimdType>(ApiType{}, DeviceKindType{});
+        constexpr uint32_t availablePipelineCount
+            = clampTransformPipelines(alpaka::getNumPipelines(ApiType{}, DeviceKindType{}));
+        constexpr uint32_t instantiationPipelineCount
+            = isCpuKind ? std::min<uint32_t>(2u, availablePipelineCount) : availablePipelineCount;
+        using ConcurrencyBytes = typename MakeConcurrencyBytes<
+            fullSimdWidth,
+            static_cast<uint32_t>(sizeof(SimdType)),
+            instantiationPipelineCount>::type;
+
         onHost::fill(queue, out, neutralElement, out.getExtents().fill(1));
-        dispatchSimdKernel<SimdType>(
-            device,
-            plan,
-            [&]<uint32_t T_concurrencyBytes>(auto const& selectedPlan)
-            {
-                queue.enqueue(
-                    selectedPlan.frameSpec,
-                    KernelBundle{
-                        SimdTransformReduceKernel<T_concurrencyBytes>{dynSharedMemBytes},
-                        numChunks,
-                        chunkExtents,
-                        extentMd,
-                        neutralElement,
-                        ALPAKA_FORWARD(out),
-                        ALPAKA_FORWARD(reduceFn),
-                        ALPAKA_FORWARD(transformFn),
-                        ALPAKA_FORWARD(in0),
-                        ALPAKA_FORWARD(in)...});
-            });
+        TransformReduceByteDispatch<ConcurrencyBytes>::run(
+            plan.concurrencyBytes,
+            queue,
+            plan.frameSpec,
+            numChunks,
+            chunkExtents,
+            extentMd,
+            dynSharedMemBytes,
+            neutralElement,
+            ALPAKA_FORWARD(out),
+            ALPAKA_FORWARD(reduceFn),
+            ALPAKA_FORWARD(transformFn),
+            ALPAKA_FORWARD(in0),
+            ALPAKA_FORWARD(in)...);
     }
 } // namespace alpaka::onHost::internal
