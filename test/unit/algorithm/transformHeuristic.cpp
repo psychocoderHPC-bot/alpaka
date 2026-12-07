@@ -139,6 +139,8 @@ TEST_CASE("transform CPU factor is guarded by problem size and SIMD width", "[tr
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 4096u, 28u) == 16u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 8192u, 28u) == 32u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 16384u, 28u) == 32u);
+    // The 32768-element threshold is the exact boundary where the cap switches from 32 to 64.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 32767u, 28u) == 32u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 32768u, 28u) == 64u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 65536u, 28u) == 64u);
     // 48-core Gold 6136: 2048/384 -> 4, 4096/384 -> 8, 8192/384 -> 16, 16384/384 -> 32.
