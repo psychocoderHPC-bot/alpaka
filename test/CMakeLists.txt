@@ -110,6 +110,12 @@ target_compile_definitions(
     unit_test_algorithm_transformFrameFactorMacro
     PRIVATE ALPAKA_TRANSFORM_FRAME_FACTOR=7)
 
+# The tuning-override helpers (transformEnvUint64, readTransformTuning) are compiled only when the
+# experimental tuning is enabled. Enable it for this target only so the environment parsing is covered.
+target_compile_definitions(
+    unit_test_algorithm_transformTuningMacro
+    PRIVATE ALPAKA_TRANSFORM_TUNING)
+
 # Expectations come from configuration, independently of compiler feature macros.
 target_compile_definitions(
     unit_test_core_openmp
