@@ -16,6 +16,16 @@
 #include "alpaka/onHost/ThreadSpec.hpp"
 #include "alpaka/tag.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <tuple>
+
 namespace alpaka::onAcc::internal
 {
     // forward declaration to avoid cyclic includes
@@ -589,6 +599,260 @@ namespace alpaka::onHost
             return frameSpec;
         }
 
+        /** Check whether the historical SIMD frame computation was requested at runtime.
+         *
+         * The historical computation is selected only when ALPAKA_FRAME_HEURISTIC is exactly "old". Any other
+         * value, including an unset variable, selects the new default formula.
+         */
+        inline bool useLegacyFrameHeuristic()
+        {
+            char const* const value = std::getenv("ALPAKA_FRAME_HEURISTIC");
+            return value != nullptr && std::strcmp(value, "old") == 0;
+        }
+
+        /** Frame extents and frame counts produced by the SIMD scheduling arithmetic. */
+        template<typename T_ExtentVec>
+        struct SimdFrameSchedule
+        {
+            T_ExtentVec frameExtents;
+            T_ExtentVec numFrames;
+        };
+
+        /** Pure SIMD scheduling arithmetic used by getSimdFrameSpec().
+         *
+         * The result depends only on the problem extents and the device limits, so it can be unit tested with
+         * GPU-like constants on a host build. Frame extents are powers of two and their product is bounded by
+         * min(512, maxThreadsPerBlock).
+         *
+         * Coverage rule. With E = elementsPerThread, c = extent / E (floor) and n = ceil(extent / E) on the fast
+         * dimension and c = n = extent on the slow dimensions, the produced frame extents F_d and frame counts K_d
+         * satisfy F_d * K_d <= c_d for every normal dimension. For a normal or large extent this bounds the covered
+         * element product F_d * K_d * E by the extent; a tiny domain may over-cover. Exact equality is not
+         * required because any uncovered remainder is handled by the caller's remainder loop.
+         *
+         * @param extentMd problem extents
+         * @param elementsPerThread elements one frame item processes in the fast dimension
+         * @param warpSizeIn device warp/subgroup size
+         * @param numMultiProcessorsIn device multiprocessor (SM/CU/Xe-core) count
+         * @param maxThreadsPerBlockIn device thread-block limit
+         */
+        template<typename T_ExtentVec>
+        inline constexpr auto computeSimdFrameSchedule(
+            T_ExtentVec const& extentMd,
+            uint64_t elementsPerThread,
+            uint64_t warpSizeIn,
+            uint64_t numMultiProcessorsIn,
+            uint64_t maxThreadsPerBlockIn) -> SimdFrameSchedule<T_ExtentVec>
+        {
+            using IndexType = alpaka::GetValueType_t<T_ExtentVec>;
+            constexpr uint32_t dim = T_ExtentVec::dim();
+            constexpr uint32_t fastDim = dim - 1u;
+            constexpr uint64_t maxUint64 = std::numeric_limits<uint64_t>::max();
+
+            elementsPerThread = std::max<uint64_t>(1u, elementsPerThread);
+            uint64_t const warpSize = std::max<uint64_t>(1u, warpSizeIn);
+            uint64_t const numMultiProcessors = std::max<uint64_t>(1u, numMultiProcessorsIn);
+            uint64_t const maxThreadsPerBlock = std::max<uint64_t>(1u, maxThreadsPerBlockIn);
+            uint64_t const frameElementCap = std::min<uint64_t>(512u, maxThreadsPerBlock);
+
+            auto const largestPowerOfTwo = [](uint64_t value) -> uint64_t
+            {
+                uint64_t result = 1u;
+                while(result <= value / 2u)
+                    result <<= 1u;
+                return result;
+            };
+            auto const roundUpToPowerOfTwo = [](uint64_t value) -> uint64_t
+            {
+                uint64_t result = 1u;
+                while(result < value)
+                    result <<= 1u;
+                return result;
+            };
+            auto const product = [](std::array<uint64_t, dim> const& values) -> uint64_t
+            {
+                uint64_t result = 1u;
+                for(uint32_t d = 0u; d < dim; ++d)
+                {
+                    if(values[d] != 0u && result > maxUint64 / values[d])
+                        result = maxUint64;
+                    else
+                        result *= values[d];
+                }
+                return result;
+            };
+
+            /* Work-item counts per dimension. The fast dimension packs elementsPerThread elements into one item,
+             * every other dimension uses one item per element. c is the number of fully covered items, n the
+             * number of items needed to cover the whole extent.
+             */
+            std::array<uint64_t, dim> coveredItems{};
+            std::array<uint64_t, dim> neededItems{};
+            uint64_t numNeededItems = 1u;
+            uint64_t numCoveredItems = 1u;
+            for(uint32_t d = 0u; d < dim; ++d)
+            {
+                uint64_t const extentD = static_cast<uint64_t>(extentMd[d]);
+                uint64_t covered = extentD;
+                uint64_t needed = extentD;
+                if(d == fastDim)
+                {
+                    covered = extentD / elementsPerThread;
+                    needed = (extentD + elementsPerThread - 1u) / elementsPerThread;
+                }
+                /* A fast extent shorter than one SIMD item cannot be covered exactly. Treat it as one item and
+                 * let the frame over-cover this dimension. */
+                covered = std::max<uint64_t>(1u, covered);
+                needed = std::max<uint64_t>(1u, needed);
+                coveredItems[d] = covered;
+                neededItems[d] = needed;
+                numNeededItems = (numNeededItems > maxUint64 / needed) ? maxUint64 : numNeededItems * needed;
+                numCoveredItems = (numCoveredItems > maxUint64 / covered) ? maxUint64 : numCoveredItems * covered;
+            }
+
+            std::array<uint64_t, dim> frameExtents{};
+            std::array<uint64_t, dim> frameCounts{};
+
+            uint64_t const tinyThreshold = 2u * warpSize;
+            if(dim == 1u)
+            {
+                /* One-dimensional scheduling matches the measured single-dimension frame specifications. */
+                if(neededItems[0] < tinyThreshold)
+                {
+                    /* Domain smaller than two warps: one frame that covers the whole extent. The frame extent is
+                     * rounded up to a power of two, reduced to the block cap and grown towards the warp size; this
+                     * is the only place where a frame may over-cover. */
+                    uint64_t extent = roundUpToPowerOfTwo(neededItems[0]);
+                    while(extent > frameElementCap)
+                        extent /= 2u;
+                    while(extent < warpSize && warpSize <= frameElementCap)
+                        extent *= 2u;
+                    frameExtents[0] = extent;
+                    frameCounts[0] = 1u;
+                }
+                else
+                {
+                    uint64_t const targetFrames = std::max<uint64_t>(
+                        1u,
+                        std::min<uint64_t>(neededItems[0] / warpSize, largestPowerOfTwo(numMultiProcessors)));
+                    uint64_t const extent = std::min(
+                        largestPowerOfTwo(coveredItems[0]),
+                        std::min(
+                            largestPowerOfTwo(frameElementCap),
+                            largestPowerOfTwo(std::max<uint64_t>(warpSize, coveredItems[0] / targetFrames))));
+                    frameExtents[0] = extent;
+                    frameCounts[0] = std::max<uint64_t>(1u, coveredItems[0] / extent);
+                }
+            }
+            else if(numNeededItems < tinyThreshold)
+            {
+                /* Tiny multi-dimensional domain: build one frame per dimension that covers the whole extent and
+                 * grow the frame towards the warp size while the product stays within the block cap. Over-coverage
+                 * is allowed here. */
+                for(uint32_t d = 0u; d < dim; ++d)
+                    frameExtents[d] = roundUpToPowerOfTwo(neededItems[d]);
+
+                /* The coverage product can exceed the block cap for degenerate shapes; halve the largest extents
+                 * until it fits. */
+                while(product(frameExtents) > frameElementCap)
+                {
+                    uint32_t largestDim = dim;
+                    uint64_t largestValue = 1u;
+                    for(uint32_t d = 0u; d < dim; ++d)
+                    {
+                        if(frameExtents[d] > largestValue)
+                        {
+                            largestDim = d;
+                            largestValue = frameExtents[d];
+                        }
+                    }
+                    if(largestDim == dim)
+                        break;
+                    frameExtents[largestDim] /= 2u;
+                }
+
+                /* Grow slow dimensions first, the fast dimension last, until the frame reaches a warp. */
+                if(warpSize <= frameElementCap)
+                {
+                    while(product(frameExtents) < warpSize)
+                    {
+                        bool grew = false;
+                        for(uint32_t d = 0u; d < dim && product(frameExtents) < warpSize; ++d)
+                        {
+                            if(product(frameExtents) <= frameElementCap / 2u)
+                            {
+                                frameExtents[d] *= 2u;
+                                grew = true;
+                            }
+                        }
+                        if(!grew)
+                            break;
+                    }
+                }
+                for(uint32_t d = 0u; d < dim; ++d)
+                    frameCounts[d] = 1u;
+            }
+            else
+            {
+                /* Normal multi-dimensional scheduling. The frame count target follows the number of
+                 * multiprocessors; the frame-extent product is bounded by the block cap and the fully covered
+                 * item product. The fast dimension receives its share first, so additional frames grow along the
+                 * slow dimensions. */
+                uint64_t const targetFrames = std::max<uint64_t>(
+                    1u,
+                    std::min<uint64_t>(numNeededItems / warpSize, largestPowerOfTwo(numMultiProcessors)));
+
+                std::array<uint64_t, dim> powerOfTwoCoveredItems{};
+                for(uint32_t d = 0u; d < dim; ++d)
+                    powerOfTwoCoveredItems[d] = largestPowerOfTwo(coveredItems[d]);
+                uint64_t const coveredProduct = product(powerOfTwoCoveredItems);
+
+                uint64_t extentProduct = std::min(
+                    largestPowerOfTwo(frameElementCap),
+                    std::min(
+                        coveredProduct,
+                        largestPowerOfTwo(std::max<uint64_t>(1u, numCoveredItems / targetFrames))));
+                if(coveredProduct >= warpSize && frameElementCap >= warpSize)
+                    extentProduct = std::max(extentProduct, warpSize);
+                extentProduct = std::max<uint64_t>(1u, extentProduct);
+
+                uint64_t remaining = extentProduct;
+                for(uint32_t d = fastDim + 1u; d-- > 0u;)
+                {
+                    uint64_t const extent = std::min(powerOfTwoCoveredItems[d], remaining);
+                    frameExtents[d] = std::max<uint64_t>(1u, extent);
+                    remaining /= frameExtents[d];
+                }
+
+                /* The greedy allocation ends at one because extentProduct never exceeds the product of the
+                 * per-dimension capacities. Give any remainder to the slowest dimension that can still hold it. */
+                if(remaining > 1u)
+                {
+                    for(uint32_t d = 0u; d < dim; ++d)
+                    {
+                        if(frameExtents[d] <= powerOfTwoCoveredItems[d] / remaining)
+                        {
+                            frameExtents[d] *= remaining;
+                            remaining = 1u;
+                            break;
+                        }
+                    }
+                }
+                ALPAKA_ASSERT(remaining == 1u);
+
+                for(uint32_t d = 0u; d < dim; ++d)
+                    frameCounts[d] = std::max<uint64_t>(1u, coveredItems[d] / frameExtents[d]);
+            }
+
+            SimdFrameSchedule<T_ExtentVec> result{};
+            for(uint32_t d = 0u; d < dim; ++d)
+            {
+                result.frameExtents[d] = static_cast<IndexType>(frameExtents[d]);
+                result.numFrames[d] = static_cast<IndexType>(frameCounts[d]);
+            }
+            return result;
+        }
+
         /** Provides a SIMD optimized frame specification
          *
          * The frame specification is optimized for a flat non-hierarchical execution via onAcc::worker::threadsInGrid.
@@ -616,11 +880,31 @@ namespace alpaka::onHost
             IndexType elementsPerFrameItem
                 = static_cast<IndexType>(getNumElemPerThread<T_DataType>(deviceApi, deviceKind));
 
-            /* The number of frames depends on an imaginary frame extent where each frame item is computing multiple
-             * elements from the problem extents.
-             */
+            /* Historical numFrames for the ALPAKA_FRAME_HEURISTIC=old path. */
             ExtentVecType numFrames
                 = divExZero(extentMd, frameExtents * frameExtents.fill(1).rAssign(elementsPerFrameItem));
+
+            /* The new default heuristic overwrites the frame extents and frame counts of all dimensions. The
+             * legacy path keeps the historical values above, where only the fast dimension is adjusted and the
+             * slow dimensions are inherited from getFrameSpec().
+             */
+            if(!useLegacyFrameHeuristic())
+            {
+                auto props = GetDeviceProperties::Op<ALPAKA_TYPEOF(internalDevice)>{}(internalDevice);
+
+                /* multiProcessorCount is the SM/CU-like scheduling-unit count. For Intel GPUs the SYCL platform
+                 * reports Xe-cores, not execution units, so no further scaling is required here.
+                 */
+                auto const schedule = computeSimdFrameSchedule(
+                    extentMd,
+                    static_cast<uint64_t>(elementsPerFrameItem),
+                    static_cast<uint64_t>(props.warpSize),
+                    static_cast<uint64_t>(props.multiProcessorCount),
+                    static_cast<uint64_t>(props.maxThreadsPerBlock));
+                frameExtents = schedule.frameExtents;
+                numFrames = schedule.numFrames;
+            }
+
             // The frame specification is not required to be a multiple of the extent, it can be smaller.
             FrameSpec frameSpec = FrameSpec{numFrames, frameExtents, executor};
             return frameSpec;

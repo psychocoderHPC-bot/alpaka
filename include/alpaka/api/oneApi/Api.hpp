@@ -14,6 +14,17 @@
 
 #include <string>
 
+/** Number of instruction pipelines assumed for Intel GPUs using the oneAPI/SYCL backend.
+ *
+ * The default can be overridden at compile time, e.g. with
+ * @code{.sh}
+ * cmake -DCMAKE_CXX_FLAGS="-DALPAKA_NUM_PIPELINES_INTEL=2"
+ * @endcode
+ */
+#ifndef ALPAKA_NUM_PIPELINES_INTEL
+#    define ALPAKA_NUM_PIPELINES_INTEL 4u
+#endif
+
 namespace alpaka
 {
     namespace api
@@ -92,6 +103,38 @@ namespace alpaka
             constexpr uint32_t operator()(api::OneApi const, deviceKind::Cpu const) const
             {
                 return onHost::internal::getCPUNumPipelines();
+            }
+        };
+
+        /* Explicit per-vendor pipeline counts. AMD GPUs interpret the SIMD units as pipelines, NVIDIA GPUs issue
+         * instructions from two warp schedulers in parallel and Intel GPUs use a configurable number of pipelines.
+         * These specializations are more specialized than the generic GPU fallback below and must be declared before
+         * it is first used.
+         */
+        template<>
+        struct GetNumPipelines::Op<api::OneApi, deviceKind::AmdGpu>
+        {
+            constexpr uint32_t operator()(api::OneApi const, deviceKind::AmdGpu const) const
+            {
+                return 4u;
+            }
+        };
+
+        template<>
+        struct GetNumPipelines::Op<api::OneApi, deviceKind::NvidiaGpu>
+        {
+            constexpr uint32_t operator()(api::OneApi const, deviceKind::NvidiaGpu const) const
+            {
+                return 2u;
+            }
+        };
+
+        template<>
+        struct GetNumPipelines::Op<api::OneApi, deviceKind::IntelGpu>
+        {
+            constexpr uint32_t operator()(api::OneApi const, deviceKind::IntelGpu const) const
+            {
+                return ALPAKA_NUM_PIPELINES_INTEL;
             }
         };
 
