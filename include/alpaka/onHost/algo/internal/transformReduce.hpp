@@ -14,12 +14,14 @@
 #include "alpaka/onAcc/Acc.hpp"
 #include "alpaka/onAcc/SimdAlgo.hpp"
 #include "alpaka/onAcc/atomic.hpp"
+#include "alpaka/onHost/algo/internal/simdDispatch.hpp"
 #include "alpaka/onHost/interface.hpp"
 #include "alpaka/onHost/logger/logger.hpp"
 #include "alpaka/trait.hpp"
 
 namespace alpaka::onHost::internal
 {
+    template<uint32_t T_concurrencyBytes>
     struct SimdTransformReduceKernel
     {
         uint32_t dynSharedMemBytes = 0u;
@@ -72,9 +74,13 @@ namespace alpaka::onHost::internal
                         alpaka::onAcc::WorkerGroup{chunkIdx + elemIdxInChunk, chunkDataExtent}};
 
                     // reduce functor with simd package support
-                    auto reducedValue
-                        = allThreads
-                              .transformReduce(acc, extentMd, neutralElement, reduceFunc, transformFunc, inputs...);
+                    auto reducedValue = allThreads.template transformReduce<T_concurrencyBytes>(
+                        acc,
+                        extentMd,
+                        neutralElement,
+                        reduceFunc,
+                        transformFunc,
+                        inputs...);
                     auto& tbSumRef = tbSum[elemIdxInChunk];
                     tbSumRef = reduceFunc(tbSumRef, reducedValue);
                 }
@@ -129,6 +135,64 @@ namespace alpaka::onHost::internal
         }
     };
 
+    template<
+        uint32_t T_concurrencyBytes,
+        typename T_Queue,
+        typename T_FrameSpec,
+        typename T_NumChunks,
+        typename T_ChunkExtents,
+        typename T_ExtentVec,
+        typename T_DataType,
+        typename T_Out,
+        typename T_ReduceFn,
+        typename T_TransformFn,
+        typename T_In0,
+        typename... T_In>
+    inline void enqueueTransformReduce(
+        T_Queue const& queue,
+        T_FrameSpec const& frameSpec,
+        T_NumChunks const& numChunks,
+        T_ChunkExtents const& chunkExtents,
+        T_ExtentVec const& extentMd,
+        uint32_t dynSharedMemBytes,
+        T_DataType const& neutralElement,
+        T_Out&& out,
+        T_ReduceFn&& reduceFn,
+        T_TransformFn&& transformFn,
+        T_In0&& in0,
+        T_In&&... in)
+    {
+        queue.enqueue(
+            frameSpec,
+            KernelBundle{
+                SimdTransformReduceKernel<T_concurrencyBytes>{dynSharedMemBytes},
+                numChunks,
+                chunkExtents,
+                extentMd,
+                neutralElement,
+                ALPAKA_FORWARD(out),
+                ALPAKA_FORWARD(reduceFn),
+                ALPAKA_FORWARD(transformFn),
+                ALPAKA_FORWARD(in0),
+                ALPAKA_FORWARD(in)...});
+    }
+
+    template<typename T_Sequence>
+    struct TransformReduceByteDispatch;
+
+    template<uint32_t... T_bytes>
+    struct TransformReduceByteDispatch<std::integer_sequence<uint32_t, T_bytes...>>
+    {
+        template<typename... T_Args>
+        static void run(uint32_t selected, T_Args&&... args)
+        {
+            [[maybe_unused]] bool const dispatched
+                = ((selected == T_bytes ? (enqueueTransformReduce<T_bytes>(ALPAKA_FORWARD(args)...), true) : false)
+                   || ...);
+            ALPAKA_ASSERT(dispatched);
+        }
+    };
+
     template<typename T_DataType>
     inline void transformReduce(
         auto const& queue,
@@ -140,39 +204,30 @@ namespace alpaka::onHost::internal
         auto&& in0,
         alpaka::concepts::IDataSource auto&&... in)
     {
-        auto extentMd = onHost::getExtents(in0);
-        using IndexType = alpaka::GetValueType_t<ALPAKA_TYPEOF(extentMd)>;
-        auto frameSpec = getSimdFrameSpec<T_DataType>(queue.getDevice(), exec, extentMd);
+        auto const extentMd = onHost::getExtents(in0);
+        using SimdType = alpaka::GetValueType_t<ALPAKA_TYPEOF(in0)>;
+        using DeviceKind = std::decay_t<ALPAKA_TYPEOF(queue.getDevice().getDeviceKind())>;
+        constexpr bool isCpuKind = transformIsCpuKind<DeviceKind>();
 
-        /* Adjust the launch parameters to not oversubscribe a device too much.
-         *
-         * @todo: This heuristic should be adjusted based on benchmarking different cases.
-         */
+        auto const device = queue.getDevice();
+        SimdPlanOptions options{};
+        if constexpr(!isCpuKind)
         {
-            IndexType multiprocessorScaling = 1u;
-            if constexpr(!(ALPAKA_TYPEOF(queue.getDevice().getDeviceKind()){} == deviceKind::cpu))
-            {
-                // For non-CPU devices, we scale the number of frames based on an arbitrary number derived from
-                // testing with the dot kernel of the bablestream benchmark.
-                multiprocessorScaling = 32u;
-            }
-
-            auto const numMultiProcessors = queue.getDevice().getDeviceProperties().multiProcessorCount;
-            auto adjsutedNumFrames = alpaka::api::util::adjustToLimit(
-                frameSpec.getNumFrames(),
-                static_cast<IndexType>(numMultiProcessors * multiprocessorScaling));
-            frameSpec = FrameSpec{adjsutedNumFrames, frameSpec.getFrameExtents(), exec};
+            auto const props = device.getDeviceProperties();
+            options.maxFrames = static_cast<uint64_t>(std::max<uint32_t>(1u, props.multiProcessorCount)) * 32u;
         }
 
-        /* Derive the chunk size and number of chunks from the SIMD optimized frame specification.
-         * The chunking parameters influences the numerical precision because it provides the possibility to control
-         * the length of the accumulation chain of a single thread.
-         */
-        auto numChunks = frameSpec.getNumFrames();
-        auto chunkExtents = frameSpec.getFrameExtents();
+        auto const plan = makeSimdKernelPlan<SimdType>(device, exec, extentMd, options);
+        auto const frameSpec = plan.frameSpec;
+        auto const numChunks = frameSpec.getNumFrames();
+        auto const chunkExtents = frameSpec.getFrameExtents();
+        auto const dynSharedMemBytes = static_cast<uint32_t>(chunkExtents.product() * sizeof(T_DataType));
 
-        auto kernelFn = SimdTransformReduceKernel{
-            static_cast<uint32_t>(frameSpec.getFrameExtents().product() * sizeof(T_DataType))};
+        static_assert(
+            std::same_as<
+                typename ALPAKA_TYPEOF(frameSpec)::index_type,
+                alpaka::GetValueType_t<std::decay_t<ALPAKA_TYPEOF(extentMd)>>>,
+            "transformReduce framespec index type must match the extent index type");
 
         ALPAKA_LOG_INFO(
             onHost::logger::memory,
@@ -180,24 +235,39 @@ namespace alpaka::onHost::internal
             {
                 std::stringstream ss;
                 ss << "transformReduce{ extents=" << extentMd << ", value_type=" << onHost::demangledName<T_DataType>()
-                   << ", " << frameSpec << ", reduceFn=" << onHost::demangledName(reduceFn)
+                   << ", " << frameSpec << ", simdWidth=" << plan.simdWidth << ", numPipelines=" << plan.numPipelines
+                   << ", concurrencyBytes=" << plan.concurrencyBytes
+                   << ", reduceFn=" << onHost::demangledName(reduceFn)
                    << ", transformFn=" << onHost::demangledName(transformFn) << " }";
                 return ss.str();
             });
 
+        using ApiType = ALPAKA_TYPEOF(alpaka::getApi(device));
+        using DeviceKindType = ALPAKA_TYPEOF(alpaka::getDeviceKind(device));
+        constexpr uint32_t fullSimdWidth = alpaka::getArchSimdWidth<SimdType>(ApiType{}, DeviceKindType{});
+        constexpr uint32_t availablePipelineCount
+            = clampTransformPipelines(alpaka::getNumPipelines(ApiType{}, DeviceKindType{}));
+        constexpr uint32_t instantiationPipelineCount
+            = isCpuKind ? std::min<uint32_t>(2u, availablePipelineCount) : availablePipelineCount;
+        using ConcurrencyBytes = typename MakeConcurrencyBytes<
+            fullSimdWidth,
+            static_cast<uint32_t>(sizeof(SimdType)),
+            instantiationPipelineCount>::type;
+
         onHost::fill(queue, out, neutralElement, out.getExtents().fill(1));
-        queue.enqueue(
-            frameSpec,
-            KernelBundle{
-                kernelFn,
-                numChunks,
-                chunkExtents,
-                extentMd,
-                neutralElement,
-                ALPAKA_FORWARD(out),
-                ALPAKA_FORWARD(reduceFn),
-                ALPAKA_FORWARD(transformFn),
-                ALPAKA_FORWARD(in0),
-                ALPAKA_FORWARD(in)...});
+        TransformReduceByteDispatch<ConcurrencyBytes>::run(
+            plan.concurrencyBytes,
+            queue,
+            plan.frameSpec,
+            numChunks,
+            chunkExtents,
+            extentMd,
+            dynSharedMemBytes,
+            neutralElement,
+            ALPAKA_FORWARD(out),
+            ALPAKA_FORWARD(reduceFn),
+            ALPAKA_FORWARD(transformFn),
+            ALPAKA_FORWARD(in0),
+            ALPAKA_FORWARD(in)...);
     }
 } // namespace alpaka::onHost::internal

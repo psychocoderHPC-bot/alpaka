@@ -180,6 +180,8 @@ void testKernels(auto const deviceSpec, auto const exec)
 
     std::cout << "executor: " << onHost::demangledName(exec) << std::endl;
     std::cout << "deviceKind: " << devAcc.getDeviceKind().getName() << std::endl;
+    std::cout << "kernel implementation: "
+              << (kernelImplementation == KernelImplementation::OnHost ? "onhost" : "legacy") << std::endl;
 
     // A MetaData class instance to keep the benchmark info and results to print later. Does not include intermediate
     // runtime data.
@@ -245,16 +247,27 @@ void testKernels(auto const deviceSpec, auto const exec)
     };
 
 
+    auto runElementwise = [&](auto&& fn, auto&&... args)
+    {
+        if(kernelImplementation == KernelImplementation::OnHost)
+            onHost::concurrent<T_DataType>(queue, exec, arraySize, ALPAKA_FORWARD(fn), ALPAKA_FORWARD(args)...);
+        else
+            queue.enqueue(
+                dataBlocking,
+                KernelBundle{SimdForEachKernel{}, ALPAKA_FORWARD(fn), ALPAKA_FORWARD(args)...});
+    };
+
     // Initialize logger before running kernels
     // Runtime result initialisation to be filled by each kernel
     runtimeResults.addKernelTimingsVec("InitKernel");
-    if(kernelsToBeExecuted == KernelsToRun::All)
+    if(kernelsToBeExecuted == KernelsToRun::All || kernelsToBeExecuted == KernelsToRun::Elementwise)
     {
         runtimeResults.addKernelTimingsVec("CopyKernel");
         runtimeResults.addKernelTimingsVec("AddKernel");
         runtimeResults.addKernelTimingsVec("TriadKernel");
         runtimeResults.addKernelTimingsVec("MultKernel");
-        runtimeResults.addKernelTimingsVec("DotKernel");
+        if(kernelsToBeExecuted == KernelsToRun::All)
+            runtimeResults.addKernelTimingsVec("DotKernel");
     }
     else if(kernelsToBeExecuted == KernelsToRun::NStream)
     {
@@ -267,12 +280,7 @@ void testKernels(auto const deviceSpec, auto const exec)
 
     // Init kernel
     measureKernelExec(
-        [&]()
-        {
-            queue.enqueue(
-                dataBlocking,
-                KernelBundle{SimdForEachKernel{}, SimdInitOp{}, bufAccInputA, bufAccInputB, bufAccOutputC});
-        },
+        [&]() { runElementwise(SimdInitOp{}, bufAccInputA, bufAccInputB, bufAccOutputC); },
         "InitKernel");
 
     // Init kernel will be run for all cases therefore add it to metadata unconditionally
@@ -284,44 +292,26 @@ void testKernels(auto const deviceSpec, auto const exec)
     // Main for loop to run the kernel-sequence
     for(auto i = 0; i < numberOfRuns; i++)
     {
-        if(kernelsToBeExecuted == KernelsToRun::All)
+        if(kernelsToBeExecuted == KernelsToRun::All || kernelsToBeExecuted == KernelsToRun::Elementwise)
         {
             // Test the copy-kernel. Copy A one by one to C.
-            measureKernelExec(
-                [&]()
-                {
-                    queue.enqueue(
-                        dataBlocking,
-                        KernelBundle{SimdForEachKernel{}, SimdCopyOp{}, bufAccInputA, bufAccOutputC});
-                },
-                "CopyKernel");
+            measureKernelExec([&]() { runElementwise(SimdCopyOp{}, bufAccInputA, bufAccOutputC); }, "CopyKernel");
 
             // Test the scaling-kernel. Calculate B=scalar*C. Where C = A.
-            measureKernelExec(
-                [&]() { queue.enqueue(dataBlocking, SimdForEachKernel{}, SimdMultOp{}, bufAccInputB, bufAccOutputC); },
-                "MultKernel");
+            measureKernelExec([&]() { runElementwise(SimdMultOp{}, bufAccInputB, bufAccOutputC); }, "MultKernel");
 
             // Test the addition-kernel. Calculate C=A+B. Where B=scalar*C or B=scalar*A.
             measureKernelExec(
-                [&]()
-                {
-                    queue.enqueue(
-                        dataBlocking,
-                        KernelBundle{SimdForEachKernel{}, SimdAddOp{}, bufAccInputA, bufAccInputB, bufAccOutputC});
-                },
+                [&]() { runElementwise(SimdAddOp{}, bufAccInputA, bufAccInputB, bufAccOutputC); },
                 "AddKernel");
         }
         // Triad kernel is run for 2 command line arguments
-        if(kernelsToBeExecuted == KernelsToRun::All || kernelsToBeExecuted == KernelsToRun::Triad)
+        if(kernelsToBeExecuted == KernelsToRun::All || kernelsToBeExecuted == KernelsToRun::Elementwise
+           || kernelsToBeExecuted == KernelsToRun::Triad)
         {
             // Test the Triad-kernel. Calculate A=B+scalar*C. Where C is A+scalar*A.
             measureKernelExec(
-                [&]()
-                {
-                    queue.enqueue(
-                        dataBlocking,
-                        KernelBundle{SimdForEachKernel{}, SimdTriadOp{}, bufAccInputA, bufAccInputB, bufAccOutputC});
-                },
+                [&]() { runElementwise(SimdTriadOp{}, bufAccInputA, bufAccInputB, bufAccOutputC); },
                 "TriadKernel");
         }
         if(kernelsToBeExecuted == KernelsToRun::All)
@@ -354,12 +344,7 @@ void testKernels(auto const deviceSpec, auto const exec)
         {
             // Test the NStream-kernel. Calculate A += B + scalar * C;
             measureKernelExec(
-                [&]()
-                {
-                    queue.enqueue(
-                        dataBlocking,
-                        KernelBundle{SimdForEachKernel{}, SimdNStreamOp{}, bufAccInputA, bufAccInputB, bufAccOutputC});
-                },
+                [&]() { runElementwise(SimdNStreamOp{}, bufAccInputA, bufAccInputB, bufAccOutputC); },
                 "NStreamKernel");
         }
         onHost::wait(queue);
@@ -393,8 +378,8 @@ void testKernels(auto const deviceSpec, auto const exec)
     // To calculate expected results by applying at host the same operation sequence
     calculateBabelstreamExpectedResults(expectedA, expectedB, expectedC);
 
-    // Verify the resulting data, if kernels are init, copy, mul, add, triad and dot kernel
-    if(kernelsToBeExecuted == KernelsToRun::All)
+    // Verify the resulting data, if kernels are init, copy, mul, add and triad
+    if(kernelsToBeExecuted == KernelsToRun::All || kernelsToBeExecuted == KernelsToRun::Elementwise)
     {
         // Find sum of the errors as sum of the differences from expected values
         constexpr T_DataType initVal{static_cast<T_DataType>(0.0)};
@@ -415,20 +400,23 @@ void testKernels(auto const deviceSpec, auto const exec)
         REQUIRE(FuzzyEqual(sumErrA / static_cast<T_DataType>(arraySize), static_cast<T_DataType>(0.0)));
         onHost::wait(queue);
 
-        // Verify Dot kernel
-        T_DataType const expectedSum = static_cast<T_DataType>(arraySize) * expectedA * expectedB;
+        if(kernelsToBeExecuted == KernelsToRun::All)
+        {
+            // Verify Dot kernel
+            T_DataType const expectedSum = static_cast<T_DataType>(arraySize) * expectedA * expectedB;
 
-        // allow a summation error of 100 epsilon per 32 mega elements
-        // The original bablesteam is always checking 8 digits only.
-        Idx presicionBaseArraySize = 32 * 1024 * 1024;
-        T_DataType epsScaling = divExZero(arraySize, presicionBaseArraySize);
-        //  Dot product should be identical to arraySize*valA*valB
-        //  Use a different equality check if floating point errors exceed the precision of FuzzyEqual function
-        REQUIRE(
-            FuzzyEqual<T_DataType>(
-                std::fabs(resultDot - expectedSum) / expectedSum,
-                static_cast<T_DataType>(0.0),
-                static_cast<T_DataType>(100.0) * epsScaling));
+            // allow a summation error of 100 epsilon per 32 mega elements
+            // The original bablesteam is always checking 8 digits only.
+            Idx presicionBaseArraySize = 32 * 1024 * 1024;
+            T_DataType epsScaling = divExZero(arraySize, presicionBaseArraySize);
+            //  Dot product should be identical to arraySize*valA*valB
+            //  Use a different equality check if floating point errors exceed the precision of FuzzyEqual function
+            REQUIRE(
+                FuzzyEqual<T_DataType>(
+                    std::fabs(resultDot - expectedSum) / expectedSum,
+                    static_cast<T_DataType>(0.0),
+                    static_cast<T_DataType>(100.0) * epsScaling));
+        }
 
         // Set workdivs of benchmark metadata to be displayed at the end
         metaData.setItem(BMInfoDataType::WorkDivInit, dataBlocking);

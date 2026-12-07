@@ -51,12 +51,23 @@ namespace
     enum class KernelsToRun
     {
         All, // init, add, copy, mul, triad, dot
+        Elementwise, // init, add, copy, mul, triad without dot
         Triad, // only init and triad
         NStream // only init and nstream
     };
 
     // Define the variable showing the kernel(s) being run
     [[maybe_unused]] KernelsToRun kernelsToBeExecuted{KernelsToRun::All};
+
+    //! Kernel launch path. Legacy keeps the historical hard-coded frame specification. OnHost routes the
+    //! elementwise kernels through onHost::concurrent and therefore through the shared SIMD heuristic.
+    enum class KernelImplementation
+    {
+        Legacy,
+        OnHost
+    };
+
+    [[maybe_unused]] KernelImplementation kernelImplementation{KernelImplementation::Legacy};
 
     //! handleCustomArguments Gets custom cmd line arguments from the all arguments.
     //! Namely gets --array-size=1234 and --number-runs=1234 and keeps the others which are
@@ -120,6 +131,12 @@ namespace
                     std::cout << "Only nstream kernel will be executed." << std::endl;
                     kernelsToBeExecuted = KernelsToRun::NStream;
                 }
+                else if(kernelsString == "elementwise")
+                {
+                    kernelsToBeExecuted = KernelsToRun::Elementwise;
+                    std::cout << "Init, copy, mul, add and triad kernels will be executed without the dot kernel."
+                              << std::endl;
+                }
                 else if(kernelsString == "triad")
                 {
                     kernelsToBeExecuted = KernelsToRun::Triad;
@@ -130,6 +147,24 @@ namespace
                     // The variable kernelsToBeExecuted default value is  "all";
                     kernelsToBeExecuted = KernelsToRun::All;
                     std::cout << "All 5 babelstream kernels are going to be executed." << std::endl;
+                }
+            }
+            else if(arg.rfind("--impl=", 0) == 0)
+            {
+                auto const implString = arg.substr(7);
+                if(implString == "legacy")
+                {
+                    kernelImplementation = KernelImplementation::Legacy;
+                    std::cout << "Using the legacy BabelStream kernel launch path." << std::endl;
+                }
+                else if(implString == "onhost")
+                {
+                    kernelImplementation = KernelImplementation::OnHost;
+                    std::cout << "Using onHost::concurrent for the elementwise BabelStream kernels." << std::endl;
+                }
+                else
+                {
+                    throw std::runtime_error("Unknown --impl value: " + implString);
                 }
             }
             else
@@ -143,8 +178,10 @@ namespace
                              "--number-runs=100\n"
                           << std::endl;
                 std::cout << "If you want to run only nstream kernel or triad kernel use --run-kernels=nstream or  "
-                             "--run-kernels=triad. Otherwise all 5 standard kernels will be executed. Copy, Mul, Add, "
-                             "Triad and Dot kernel."
+                             "--run-kernels=triad. Use --run-kernels=elementwise to run Init, Copy, Mul, Add and "
+                             "Triad without the Dot kernel. Otherwise all 5 standard kernels will be executed.\n"
+                          << "Use --impl=legacy for the historical frame specification or --impl=onhost to route "
+                             "the elementwise kernels through onHost::concurrent."
                           << std::endl;
             }
         }
@@ -396,7 +433,7 @@ namespace
         // All items of arrays are the same, therefore an expected value is for the whole array
         for(auto i = 0; i < numberOfRuns; i++)
         {
-            if(kernelsToBeExecuted == KernelsToRun::All)
+            if(kernelsToBeExecuted == KernelsToRun::All || kernelsToBeExecuted == KernelsToRun::Elementwise)
             {
                 expectedC = expectedA;
                 expectedB = static_cast<T>(scalarVal) * expectedC;
