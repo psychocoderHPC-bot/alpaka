@@ -127,6 +127,9 @@ TEST_CASE("transform CPU factor is guarded by problem size and SIMD width", "[tr
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 8192u, 14u) == 32u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 16384u, 14u) == 32u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 65536u, 14u) == 32u);
+    // The 32-scheduling-unit threshold is the exact boundary where the narrow-vector cap switches from 32 to 64.
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 32768u, 31u) == 32u);
+    STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(16u, 32768u, 32u) == 64u);
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::NumaCpu>(16u, 65536u, 72u) == 64u);
     // AVX-512 CPU vectors keep one frame below 2048 elements.
     STATIC_REQUIRE(heuristic::transformFrameFactorForExtent<deviceKind::Cpu>(64u, 512u, 28u) == 1u);
