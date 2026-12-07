@@ -285,6 +285,33 @@ TEST_CASE("transform saturation arithmetic does not wrap", "[transform][heuristi
     CHECK(heuristic::totalFrameCount(huge) == max);
 }
 
+TEST_CASE("largestPowerOfTwo and saturatingMul hold at the boundaries", "[transform][heuristic]")
+{
+    constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+
+    // A value that is itself a power of two is returned unchanged.
+    STATIC_REQUIRE(heuristic::largestPowerOfTwo(2u) == 2u);
+    STATIC_REQUIRE(heuristic::largestPowerOfTwo(4u) == 4u);
+    STATIC_REQUIRE(heuristic::largestPowerOfTwo(8u) == 8u);
+    STATIC_REQUIRE(heuristic::largestPowerOfTwo(64u) == 64u);
+    STATIC_REQUIRE(heuristic::largestPowerOfTwo(1024u) == 1024u);
+
+    // One above a power of two rounds down to it.
+    STATIC_REQUIRE(heuristic::largestPowerOfTwo(3u) == 2u);
+    STATIC_REQUIRE(heuristic::largestPowerOfTwo(5u) == 4u);
+    STATIC_REQUIRE(heuristic::largestPowerOfTwo(65u) == 64u);
+    STATIC_REQUIRE(heuristic::largestPowerOfTwo(255u) == 128u);
+
+    // A product that is just under max is returned exactly (max-1 is the largest even number below max).
+    STATIC_REQUIRE(heuristic::saturatingMul(max / 2u, 2u) == max - 1u);
+    // The product just above max overflows and saturates to max.
+    STATIC_REQUIRE(heuristic::saturatingMul(max / 2u + 1u, 2u) == max);
+    // A power-of-two times one stays exact.
+    STATIC_REQUIRE(heuristic::saturatingMul(1024u, 1u) == 1024u);
+    // Zero dominates.
+    STATIC_REQUIRE(heuristic::saturatingMul(0u, 1u) == 0u);
+}
+
 TEST_CASE("transform candidate enumeration covers width one and every dispatch byte", "[transform][heuristic]")
 {
     auto const checkCoverage = [&]<uint32_t T_width, uint32_t T_typeSize, uint32_t T_pipelines>()
