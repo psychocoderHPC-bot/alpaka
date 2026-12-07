@@ -627,6 +627,25 @@ TEST_CASE("transform selection is deterministic", "[transform][heuristic]")
         CHECK(
             heuristic::selectTransformCandidate(plan.candidatesView())
             == heuristic::selectTransformCandidate(plan.candidatesView()));
+        // The whole plan, not just the selected index, must be reproducible: every candidate field and the
+        // frame schedule are a pure function of the inputs, so hidden state or non-determinism changes them.
+        CHECK(plan.numCandidates == first.numCandidates);
+        CHECK(plan.targetFrames == first.targetFrames);
+        CHECK(plan.scheduleTargetFrames == first.scheduleTargetFrames);
+        CHECK(plan.saturationTarget == first.saturationTarget);
+        CHECK(plan.frameExtents == first.frameExtents);
+        CHECK(plan.numFrames == first.numFrames);
+        for(std::size_t i = 0u; i < plan.numCandidates; ++i)
+        {
+            CHECK(plan.candidates[i].simdWidth == first.candidates[i].simdWidth);
+            CHECK(plan.candidates[i].numPipelines == first.candidates[i].numPipelines);
+            CHECK(plan.candidates[i].elementsPerThread == first.candidates[i].elementsPerThread);
+            CHECK(plan.candidates[i].concurrencyBytes == first.candidates[i].concurrencyBytes);
+            CHECK(plan.candidates[i].totalFrames == first.candidates[i].totalFrames);
+            CHECK(plan.candidates[i].saturates == first.candidates[i].saturates);
+            CHECK(plan.candidates[i].frameExtents == first.candidates[i].frameExtents);
+            CHECK(plan.candidates[i].numFrames == first.candidates[i].numFrames);
+        }
     }
 }
 
