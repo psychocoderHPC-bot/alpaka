@@ -6,8 +6,8 @@
 #include "misc.hpp"
 
 #include <alpaka/alpaka.hpp>
+#include <alpaka/onHost/algo/internal/simdDispatch.hpp>
 
-#include <bit>
 #include <chrono>
 #include <iostream>
 
@@ -44,6 +44,7 @@ namespace haccmkAlpaka
         return result;
     }
 
+    template<uint32_t T_concurrencyBytes>
     struct Step10Kernel
     {
         // kernel signature kept identical to the original HACC benchmark
@@ -67,8 +68,13 @@ namespace haccmkAlpaka
             constexpr float const ma0 = 0.269327, ma1 = -0.0750978, ma2 = 0.0114808, ma3 = -0.00109313,
                                   ma4 = 0.0000605491, ma5 = -0.00000147177;
 
-            for(auto i :
-                alpaka::onAcc::makeIdxMap(acc, alpaka::onAcc::worker::linearThreadsInGrid, alpaka::IdxRange{n1}))
+            /* One block handles one active particle, so all threads in the block
+             * can cooperate on the inner reduction with the dispatch frame spec.
+             */
+            bool const firstThreadInBlock
+                = alpaka::linearize(acc[alpaka::layer::thread].count(), acc[alpaka::layer::thread].idx()) == 0;
+
+            for(auto i : alpaka::onAcc::makeIdxMap(acc, alpaka::onAcc::worker::blocksInGrid, alpaka::IdxRange{n1}))
             {
                 auto move = DeltaMove<float>{0, 0, 0};
 
@@ -77,7 +83,7 @@ namespace haccmkAlpaka
                 float zzi = zz[i];
 
                 auto simdGrid = onAcc::SimdAlgo{onAcc::worker::allThreads};
-                move = simdGrid.transformReduce(
+                move = simdGrid.template transformReduce<T_concurrencyBytes>(
                     acc,
                     Vec{n2},
                     move,
@@ -121,9 +127,12 @@ namespace haccmkAlpaka
                  * This differs to the original publication but is necessary due to an OpenMP bug in the original
                  * implementation.
                  */
-                vx2[i] = move.x * fcoeff;
-                vy2[i] = move.y * fcoeff;
-                vz2[i] = move.z * fcoeff;
+                if(firstThreadInBlock)
+                {
+                    vx2[i] = move.x * fcoeff;
+                    vy2[i] = move.y * fcoeff;
+                    vz2[i] = move.z * fcoeff;
+                }
             }
         }
     };
@@ -163,19 +172,17 @@ namespace haccmkAlpaka
         onHost::memcpy(queue, dZz, zz);
         onHost::memcpy(queue, dMass, mass);
 
-        auto devProps = devAcc.getDeviceProperties();
-        // 8 is used for GPUs to provide at least frames to each multiprocessor
-        uint32_t suggestedNumFrames = devProps.multiProcessorCount * 8u;
-        // crop to the outer loop count if needed
-        int numeFrames = std::min(n1, static_cast<int>(suggestedNumFrames));
-        uint32_t possibleChunkSize = std::bit_floor(static_cast<uint32_t>(alpaka::divExZero(n1, numeFrames)));
-        uint32_t numElementsPerThread = getNumElemPerThread<float>(devAcc.getApi(), devAcc.getDeviceKind());
-        uint32_t frameExtent = alpaka::divExZero(possibleChunkSize, numElementsPerThread);
-        frameExtent = std::bit_floor(frameExtent);
-        frameExtent = frameExtent < devProps.warpSize ? devProps.warpSize : frameExtent;
-        auto frameSpec = onHost::FrameSpec{numeFrames, static_cast<int>(frameExtent), exec};
+        onHost::internal::SimdPlanOptions planOptions{};
+        // crop to the outer loop count, matching the previous frame-spec heuristic
+        planOptions.maxFrames = static_cast<uint64_t>(n1);
+        auto const plan = onHost::internal::makeSimdKernelPlan<float>(
+            devAcc,
+            exec,
+            alpaka::Vec<int, 1u>{n1},
+            planOptions);
 
-        std::cout << "FrameSpec " << frameSpec << std::endl;
+        std::cout << "FrameSpec " << plan.frameSpec << " concurrencyBytes " << plan.concurrencyBytes << " simdWidth "
+                  << plan.simdWidth << " numPipelines " << plan.numPipelines << std::endl;
 
         float totalTime = 0.f;
 
@@ -189,10 +196,28 @@ namespace haccmkAlpaka
             onHost::wait(devAcc);
             auto start = std::chrono::steady_clock::now();
 
-            auto const haccKernel
-                = KernelBundle{Step10Kernel{}, n1, n2, dXx, dYy, dZz, dMass, dVx2, dVy2, dVz2, fsrmax, mpRsm, fcoeff};
-
-            queue.enqueue(frameSpec, haccKernel);
+            onHost::internal::dispatchSimdKernel<float>(
+                devAcc,
+                plan,
+                [&]<uint32_t T_concurrencyBytes>(auto const& selectedPlan)
+                {
+                    queue.enqueue(
+                        selectedPlan.frameSpec,
+                        KernelBundle{
+                            Step10Kernel<T_concurrencyBytes>{},
+                            n1,
+                            n2,
+                            dXx,
+                            dYy,
+                            dZz,
+                            dMass,
+                            dVx2,
+                            dVy2,
+                            dVz2,
+                            fsrmax,
+                            mpRsm,
+                            fcoeff});
+                });
             onHost::wait(devAcc);
             auto end = std::chrono::steady_clock::now();
             auto time = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
