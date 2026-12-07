@@ -680,6 +680,9 @@ TEST_CASE("transform preferred elements per thread follows device concurrency", 
     // 192 CUs give exactly 6144 (no round-up), 193 give 6176 (round-up to 4).
     CHECK(heuristic::transformPreferredElementsPerThread(32u, 192u) == 2u);
     CHECK(heuristic::transformPreferredElementsPerThread(32u, 193u) == 4u);
+    // The same rounding threshold at wave64: 96 CUs give 6144 (no round-up), 97 give 6208 (round-up to 4).
+    CHECK(heuristic::transformPreferredElementsPerThread(64u, 96u) == 2u);
+    CHECK(heuristic::transformPreferredElementsPerThread(64u, 97u) == 4u);
     CHECK(heuristic::transformPreferredElementsPerThread(0u, 0u) == 1u);
 }
 
