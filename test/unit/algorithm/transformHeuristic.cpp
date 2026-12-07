@@ -962,3 +962,88 @@ TEST_CASE("totalElementCount saturates instead of wrapping", "[transform][heuris
     // A dimension of one leaves the product unchanged.
     CHECK(heuristic::totalElementCount(Vec2u{1u, 4096u}) == 4096u);
 }
+
+TEST_CASE("preferTransformCandidate orders candidates correctly", "[transform][heuristic]")
+{
+    using C = heuristic::TransformCandidate<Vec1u>;
+
+    // Saturating candidate always beats non-saturating.
+    C sat{};
+    sat.saturates = true;
+    sat.simdWidth = 1u;
+    sat.numPipelines = 1u;
+    sat.elementsPerThread = 1u;
+    C nonSat{};
+    nonSat.saturates = false;
+    nonSat.simdWidth = 16u;
+    nonSat.numPipelines = 4u;
+    nonSat.elementsPerThread = 64u;
+    CHECK(heuristic::preferTransformCandidate(sat, nonSat));
+    CHECK_FALSE(heuristic::preferTransformCandidate(nonSat, sat));
+
+    // Among saturating: wider SIMD width wins.
+    C satWide{};
+    satWide.saturates = true;
+    satWide.simdWidth = 8u;
+    satWide.numPipelines = 1u;
+    C satNarrow{};
+    satNarrow.saturates = true;
+    satNarrow.simdWidth = 4u;
+    satNarrow.numPipelines = 1u;
+    CHECK(heuristic::preferTransformCandidate(satWide, satNarrow));
+    CHECK_FALSE(heuristic::preferTransformCandidate(satNarrow, satWide));
+
+    // Among saturating, same width: fewer pipelines wins.
+    C satFewPipes{};
+    satFewPipes.saturates = true;
+    satFewPipes.simdWidth = 8u;
+    satFewPipes.numPipelines = 1u;
+    C satManyPipes{};
+    satManyPipes.saturates = true;
+    satManyPipes.simdWidth = 8u;
+    satManyPipes.numPipelines = 2u;
+    CHECK(heuristic::preferTransformCandidate(satFewPipes, satManyPipes));
+    CHECK_FALSE(heuristic::preferTransformCandidate(satManyPipes, satFewPipes));
+
+    // Among non-saturating: fewer elements per thread wins.
+    C nonSatFew{};
+    nonSatFew.saturates = false;
+    nonSatFew.simdWidth = 4u;
+    nonSatFew.numPipelines = 1u;
+    nonSatFew.elementsPerThread = 4u;
+    C nonSatMany{};
+    nonSatMany.saturates = false;
+    nonSatMany.simdWidth = 8u;
+    nonSatMany.numPipelines = 1u;
+    nonSatMany.elementsPerThread = 8u;
+    CHECK(heuristic::preferTransformCandidate(nonSatFew, nonSatMany));
+    CHECK_FALSE(heuristic::preferTransformCandidate(nonSatMany, nonSatFew));
+
+    // Among non-saturating, same elements: narrower SIMD width wins.
+    C nonSatNarrow{};
+    nonSatNarrow.saturates = false;
+    nonSatNarrow.simdWidth = 4u;
+    nonSatNarrow.numPipelines = 1u;
+    nonSatNarrow.elementsPerThread = 4u;
+    C nonSatWide{};
+    nonSatWide.saturates = false;
+    nonSatWide.simdWidth = 8u;
+    nonSatWide.numPipelines = 1u;
+    nonSatWide.elementsPerThread = 4u;
+    CHECK(heuristic::preferTransformCandidate(nonSatNarrow, nonSatWide));
+    CHECK_FALSE(heuristic::preferTransformCandidate(nonSatWide, nonSatNarrow));
+
+    // Among non-saturating, same elements and width: fewer pipelines wins.
+    C nonSatFewP{};
+    nonSatFewP.saturates = false;
+    nonSatFewP.simdWidth = 4u;
+    nonSatFewP.numPipelines = 1u;
+    nonSatFewP.elementsPerThread = 4u;
+    C nonSatManyP{};
+    nonSatManyP.saturates = false;
+    nonSatManyP.simdWidth = 4u;
+    nonSatManyP.numPipelines = 2u;
+    nonSatManyP.elementsPerThread = 4u;
+    CHECK(heuristic::preferTransformCandidate(nonSatFewP, nonSatManyP));
+    CHECK_FALSE(heuristic::preferTransformCandidate(nonSatManyP, nonSatFewP));
+}
