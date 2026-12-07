@@ -286,8 +286,12 @@ TEST_CASE("transform frame extent is capped at 512 on every backend", "[transfor
 TEST_CASE("transform selects the width-one rung for oneAPI Intel GPUs", "[transform][heuristic]")
 {
     STATIC_REQUIRE(heuristic::transformMaxSelectedSimdWidth<deviceKind::IntelGpu>(4u) == 1u);
+    // Intel caps every full width to one, not only the rung above one.
+    STATIC_REQUIRE(heuristic::transformMaxSelectedSimdWidth<deviceKind::IntelGpu>(16u) == 1u);
     STATIC_REQUIRE(heuristic::transformMaxSelectedSimdWidth<deviceKind::NvidiaGpu>(4u) == 4u);
+    STATIC_REQUIRE(heuristic::transformMaxSelectedSimdWidth<deviceKind::AmdGpu>(4u) == 4u);
     STATIC_REQUIRE(heuristic::transformMaxSelectedSimdWidth<deviceKind::Cpu>(16u) == 16u);
+    STATIC_REQUIRE(heuristic::transformMaxSelectedSimdWidth<deviceKind::NumaCpu>(16u) == 16u);
 
     auto const plan = heuristic::makeTransformPlan(
         Vec1u{65536u},
@@ -709,6 +713,15 @@ TEST_CASE("transform preferred elements per thread follows device concurrency", 
     CHECK(heuristic::transformPreferredElementsPerThread(64u, 192u) == 4u);
     CHECK(heuristic::transformPreferredElementsPerThread(64u, 193u) == 8u);
     CHECK(heuristic::transformPreferredElementsPerThread(0u, 0u) == 1u);
+}
+
+TEST_CASE("transform preferred elements per thread round-up threshold at warpSize 32", "[transform][heuristic]")
+{
+    // The rounding threshold for result=4 is residentThreads > 12288 (4*3*2048/2). At warpSize 32,
+    // the ratio band for result=4 is MP in [256, 511]. 384 CUs give 12288 (no round-up), 385 give
+    // 12320 (round-up to 8).
+    CHECK(heuristic::transformPreferredElementsPerThread(32u, 384u) == 4u);
+    CHECK(heuristic::transformPreferredElementsPerThread(32u, 385u) == 8u);
 }
 
 TEST_CASE("transform raises elements per thread only while frames stay wide", "[transform][heuristic]")
