@@ -776,3 +776,31 @@ TEST_CASE("GPU plan recomputes the frame schedule when the schedule target diffe
     }
     CHECK(differs);
 }
+
+TEST_CASE("transform scan handles non-power-of-two SIMD widths", "[transform][heuristic]")
+{
+    // A non-power-of-two fullSimdWidth (12, as on some oneAPI builds) descends
+    // 12 -> 6 -> 3 -> 1 (4 rungs). The scan must produce candidates for every
+    // rung and select a valid one. The elementsPerThread values are
+    // 12*p, 6*p, 3*p, p for each pipeline p.
+    auto const plan = planFor(Vec1u{65536u}, 12u, 4u, 1u, 64u, 1024u, 16u, 4u);
+    CHECK(plan.numCandidates > 0u);
+    auto const& selected = plan.candidates[plan.selected];
+    CHECK(selected.simdWidth <= 12u);
+    CHECK(selected.numPipelines >= 1u);
+    // The width-one rung must be present (the final fallback).
+    bool hasWidthOne = false;
+    for(std::size_t i = 0u; i < plan.numCandidates; ++i)
+        hasWidthOne = hasWidthOne || plan.candidates[i].simdWidth == 1u;
+    CHECK(hasWidthOne);
+    // The widest rung must be present.
+    bool hasMaxWidth = false;
+    for(std::size_t i = 0u; i < plan.numCandidates; ++i)
+        hasMaxWidth = hasMaxWidth || plan.candidates[i].simdWidth == 12u;
+    CHECK(hasMaxWidth);
+    // maxSimdWidthRungs(12) must be 4 (12, 6, 3, 1).
+    CHECK(heuristic::maxSimdWidthRungs(12u) == 4u);
+    // And the guard must hold for this width.
+    static_assert(
+        heuristic::maxSimdWidthRungs(12u) * heuristic::transformMaxPipelineRungs <= heuristic::transformMaxCandidates);
+}
