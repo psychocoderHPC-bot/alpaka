@@ -68,13 +68,8 @@ namespace haccmkAlpaka
             constexpr float const ma0 = 0.269327, ma1 = -0.0750978, ma2 = 0.0114808, ma3 = -0.00109313,
                                   ma4 = 0.0000605491, ma5 = -0.00000147177;
 
-            /* One block handles one active particle, so all threads in the block
-             * can cooperate on the inner reduction with the dispatch frame spec.
-             */
-            bool const firstThreadInBlock
-                = alpaka::linearize(acc[alpaka::layer::thread].count(), acc[alpaka::layer::thread].idx()) == 0;
-
-            for(auto i : alpaka::onAcc::makeIdxMap(acc, alpaka::onAcc::worker::blocksInGrid, alpaka::IdxRange{n1}))
+            for(auto i :
+                alpaka::onAcc::makeIdxMap(acc, alpaka::onAcc::worker::linearThreadsInGrid, alpaka::IdxRange{n1}))
             {
                 auto move = DeltaMove<float>{0, 0, 0};
 
@@ -127,12 +122,9 @@ namespace haccmkAlpaka
                  * This differs to the original publication but is necessary due to an OpenMP bug in the original
                  * implementation.
                  */
-                if(firstThreadInBlock)
-                {
-                    vx2[i] = move.x * fcoeff;
-                    vy2[i] = move.y * fcoeff;
-                    vz2[i] = move.z * fcoeff;
-                }
+                vx2[i] = move.x * fcoeff;
+                vy2[i] = move.y * fcoeff;
+                vz2[i] = move.z * fcoeff;
             }
         }
     };
