@@ -104,6 +104,18 @@ endfunction()
 
 alpaka_add_test_target(unit_test_ ${CMAKE_CURRENT_SOURCE_DIR}/unit/**)
 
+# The frame-factor override test must be compiled with a non-default macro value.
+# All other targets keep the production default.
+target_compile_definitions(
+    unit_test_algorithm_transformFrameFactorMacro
+    PRIVATE ALPAKA_TRANSFORM_FRAME_FACTOR=7)
+
+# The tuning-override helpers (transformEnvUint64, readTransformTuning) are compiled only when the
+# experimental tuning is enabled. Enable it for this target only so the environment parsing is covered.
+target_compile_definitions(
+    unit_test_algorithm_transformTuningMacro
+    PRIVATE ALPAKA_TRANSFORM_TUNING)
+
 # Expectations come from configuration, independently of compiler feature macros.
 target_compile_definitions(
     unit_test_core_openmp
