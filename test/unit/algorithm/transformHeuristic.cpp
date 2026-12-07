@@ -75,9 +75,19 @@ TEST_CASE("transform frame factor is compile-time device kind based", "[transfor
     // AVX2-sized CPU vectors keep one frame per scheduling unit.
     STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(32u) == 1u);
     STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NumaCpu>(32u) == 1u);
+    // The CPU factor is one for any vector width between 17 and 63 bytes (AVX2-sized, not AVX-512).
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(17u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(63u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NumaCpu>(17u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NumaCpu>(63u) == 1u);
     // AVX-512-sized CPU vectors use the high target as well.
     STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(64u) == 16u);
     STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NumaCpu>(64u) == 16u);
+    // The boundary is inclusive: exactly 64 bytes is the high target, 63 is not.
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(63u) == 1u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(64u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(15u) == 16u);
+    STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(16u) == 16u);
     // Narrow 16-byte CPU vectors (NEON, SSE) use the high target too.
     STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::Cpu>(16u) == 16u);
     STATIC_REQUIRE(heuristic::transformFrameFactor<deviceKind::NumaCpu>(16u) == 16u);
