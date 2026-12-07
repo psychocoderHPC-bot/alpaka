@@ -741,6 +741,8 @@ TEST_CASE("transform Intel GPU schedule factor uses small blocks", "[transform][
     STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(12288u, 16u) == 4u);
     STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(16384u, 16u) == 8u);
     STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(24576u, 16u) == 8u);
+    // The 32768-element boundary is where the chunk count goes from 3 to 4, doubling the factor from 8 to 16.
+    STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32767u, 16u) == 8u);
     STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(32768u, 16u) == 16u);
     STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(49152u, 16u) == 16u);
     STATIC_REQUIRE(heuristic::transformScheduleFrameFactorForExtent<deviceKind::IntelGpu>(65536u, 16u) == 32u);
