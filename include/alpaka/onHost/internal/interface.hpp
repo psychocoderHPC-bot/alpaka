@@ -4,6 +4,7 @@
 
 #pragma once
 #include "alpaka/KernelBundle.hpp"
+#include "alpaka/api/syclGeneric/Api.hpp"
 #include "alpaka/api/trait.hpp"
 #include "alpaka/core/Assert.hpp"
 #include "alpaka/core/DictTraits.hpp"
@@ -15,6 +16,12 @@
 #include "alpaka/onHost/QueuePolicyList.hpp"
 #include "alpaka/onHost/ThreadSpec.hpp"
 #include "alpaka/tag.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+#include <type_traits>
 
 namespace alpaka::onAcc::internal
 {
@@ -589,6 +596,54 @@ namespace alpaka::onHost
             return frameSpec;
         }
 
+        /** Check whether a boolean environment variable is enabled.
+         *
+         * The variable is disabled when it is unset, empty or exactly "0".
+         */
+        inline constexpr bool envFlagEnabled(char const* name)
+        {
+            if(std::is_constant_evaluated())
+                return false;
+            char const* value = std::getenv(name);
+            if(value == nullptr || value[0] == '\0')
+                return false;
+            return !(value[0] == '0' && value[1] == '\0');
+        }
+
+        /** Check whether the experimental SIMD frame heuristic is enabled at runtime.
+         *
+         * The default (environment variable unset or set to "0") preserves the historical behavior.
+         */
+        inline constexpr bool simdFrameHeuristicEnabled()
+        {
+            return envFlagEnabled("ARC_HEUR");
+        }
+
+        /** Check whether the experimental SIMD frame heuristic is also applied to GPU device kinds.
+         *
+         * The default (environment variable unset or set to "0") keeps the historical GPU behavior even when
+         * ARC_HEUR is enabled.
+         */
+        inline constexpr bool simdGpuFrameHeuristicEnabled()
+        {
+            return envFlagEnabled("ARC_HEUR_GPU");
+        }
+
+        /** Read a non-negative integer from an environment variable, falling back to @p defaultValue. */
+        inline constexpr uint32_t envUint32(char const* name, uint32_t const defaultValue)
+        {
+            if(std::is_constant_evaluated())
+                return defaultValue;
+            char const* value = std::getenv(name);
+            if(value == nullptr || value[0] == '\0')
+                return defaultValue;
+            char* end = nullptr;
+            unsigned long const parsed = std::strtoul(value, &end, 10);
+            if(end == value)
+                return defaultValue;
+            return static_cast<uint32_t>(std::min<unsigned long>(parsed, std::numeric_limits<uint32_t>::max()));
+        }
+
         /** Provides a SIMD optimized frame specification
          *
          * The frame specification is optimized for a flat non-hierarchical execution via onAcc::worker::threadsInGrid.
@@ -621,6 +676,115 @@ namespace alpaka::onHost
              */
             ExtentVecType numFrames
                 = divExZero(extentMd, frameExtents * frameExtents.fill(1).rAssign(elementsPerFrameItem));
+
+            /* Classify the device so the experimental heuristic can be limited to CPU kinds, including the SYCL CPU
+             * kind. Every GPU kind keeps the historical frame specification unless ARC_HEUR_GPU forces the
+             * experiment.
+             */
+            constexpr bool isCpuKind = std::is_same_v<ALPAKA_TYPEOF(deviceKind), alpaka::deviceKind::Cpu>
+                                       || std::is_same_v<ALPAKA_TYPEOF(deviceKind), alpaka::deviceKind::NumaCpu>;
+            /* ARC_HEUR enables the heuristic for CPU kinds. ARC_HEUR_GPU is an experimental force that extends it to
+             * every GPU kind, including the oneAPI Intel GPU, CUDA and HIP, but still requires ARC_HEUR.
+             *
+             * The environment is read in runtime if statements. Initializing a `bool const` from these helpers lets
+             * the compiler constant-evaluate the initializer, where std::is_constant_evaluated() is true and the
+             * flag folds to false, which removes the whole heuristic as dead code.
+             */
+            bool useSimdFrameHeuristic = false;
+            if(simdFrameHeuristicEnabled())
+            {
+                if constexpr(isCpuKind)
+                    useSimdFrameHeuristic = true;
+                else if(simdGpuFrameHeuristicEnabled())
+                    useSimdFrameHeuristic = true;
+            }
+
+            /* The experimental path selects the number of threads per block (frame extent in the fast dimension) and
+             * the number of thread blocks (frames in the fast dimension) with a model of the SIMD width and the
+             * instruction-level parallelism. Slow-dimension frame extents are inherited from the historical
+             * heuristic above, therefore this path only needs to replace the fast dimension.
+             */
+            if(useSimdFrameHeuristic)
+            {
+                auto props = GetDeviceProperties::Op<ALPAKA_TYPEOF(internalDevice)>{}(internalDevice);
+
+                constexpr auto apiTag = ALPAKA_TYPEOF(deviceApi){};
+                constexpr auto kindTag = ALPAKA_TYPEOF(deviceKind){};
+                constexpr uint32_t simdWidth = getArchSimdWidth<T_DataType>(apiTag, kindTag);
+                constexpr uint32_t numPipelines = getNumPipelines(apiTag, kindTag);
+                uint64_t const elementsPerThread = static_cast<uint64_t>(simdWidth) * numPipelines;
+
+                uint32_t const warpSize = std::max(1u, props.warpSize);
+                uint32_t const numMultiProcessors = std::max(1u, props.multiProcessorCount);
+                uint32_t const maxThreadsPerBlock = std::max(1u, props.maxThreadsPerBlock);
+
+                uint64_t const numFastDimElements = static_cast<uint64_t>(extentMd.back());
+                // Maximum number of independent SIMD groups, this bounds threads * frames.
+                uint64_t const maxGroups
+                    = (numFastDimElements >= elementsPerThread) ? numFastDimElements / elementsPerThread : 1u;
+
+                uint32_t threads = std::max(
+                    1u,
+                    roundDownToPowerOfTwo(static_cast<uint32_t>(std::min<uint64_t>(warpSize, maxGroups))));
+                uint32_t frames = 1u;
+                if(static_cast<uint64_t>(numMultiProcessors) * threads <= maxGroups)
+                {
+                    frames = numMultiProcessors;
+                }
+                else if(maxGroups >= numMultiProcessors)
+                {
+                    threads = std::max(
+                        1u,
+                        roundDownToPowerOfTwo(
+                            static_cast<uint32_t>(
+                                std::min<uint64_t>(maxGroups / numMultiProcessors, maxThreadsPerBlock))));
+                    frames = numMultiProcessors;
+                }
+                else
+                {
+                    threads = 1u;
+                    frames = static_cast<uint32_t>(maxGroups);
+                }
+
+                // The host CPU backend maps every frame to a single thread, so threads per block must stay one.
+                if(isCpuKind)
+                    threads = 1u;
+
+                uint32_t span = std::max(1u, std::min(envUint32("ARC_SPAN", 512u), maxThreadsPerBlock));
+                uint32_t const threadsCap = std::max(1u, roundDownToPowerOfTwo(span));
+                if(!isCpuKind)
+                {
+                    while(threads < threadsCap && static_cast<uint64_t>(threads) * 2u * frames <= maxGroups)
+                        threads *= 2u;
+                }
+
+                uint32_t probe = std::max(1u, envUint32("ARC_PROBE", 256u));
+                uint32_t maxFramesPerMultiProcessor = std::max(1u, envUint32("ARC_MPK", 8u));
+                uint32_t const framesProbe = static_cast<uint32_t>(std::min<uint64_t>(
+                    numFastDimElements / (elementsPerThread * probe),
+                    std::numeric_limits<uint32_t>::max()));
+                uint32_t const framesCap = static_cast<uint32_t>(std::min<uint64_t>(
+                    static_cast<uint64_t>(maxFramesPerMultiProcessor) * numMultiProcessors,
+                    std::max<uint64_t>(numMultiProcessors, framesProbe)));
+                while(frames < framesCap && static_cast<uint64_t>(frames) * 2u * threads <= maxGroups)
+                    frames *= 2u;
+
+                // Enforce the SIMD invariant: the launched frames must not describe more work than available.
+                while(threads > 1u && static_cast<uint64_t>(threads) * frames > maxGroups)
+                    threads /= 2u;
+                while(frames > 1u && static_cast<uint64_t>(threads) * frames > maxGroups)
+                    frames /= 2u;
+
+                // A frame extent maps to threads per block, so the slow-dimension product times threads must fit.
+                uint64_t const slowDimensionsProduct
+                    = static_cast<uint64_t>(frameExtents.product() / frameExtents.back());
+                while(threads > 1u && slowDimensionsProduct * threads > maxThreadsPerBlock)
+                    threads /= 2u;
+
+                frameExtents.back() = static_cast<IndexType>(threads);
+                numFrames.back() = static_cast<IndexType>(frames);
+            }
+
             // The frame specification is not required to be a multiple of the extent, it can be smaller.
             FrameSpec frameSpec = FrameSpec{numFrames, frameExtents, executor};
             return frameSpec;
