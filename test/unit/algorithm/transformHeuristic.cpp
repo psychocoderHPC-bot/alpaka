@@ -821,3 +821,12 @@ TEST_CASE("forceWidth falls back to the full scan when no rung matches", "[trans
     // Width 5 is not a rung, so it must not have been selected.
     CHECK(selected.simdWidth != 5u);
 }
+
+TEST_CASE("transformIsCpuKind classifies device kinds", "[transform][heuristic]")
+{
+    CHECK(heuristic::transformIsCpuKind<alpaka::deviceKind::Cpu>());
+    CHECK(heuristic::transformIsCpuKind<alpaka::deviceKind::NumaCpu>());
+    CHECK(!heuristic::transformIsCpuKind<alpaka::deviceKind::NvidiaGpu>());
+    CHECK(!heuristic::transformIsCpuKind<alpaka::deviceKind::AmdGpu>());
+    CHECK(!heuristic::transformIsCpuKind<alpaka::deviceKind::IntelGpu>());
+}
