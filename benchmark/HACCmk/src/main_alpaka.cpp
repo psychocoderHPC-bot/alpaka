@@ -6,10 +6,11 @@
 #include "misc.hpp"
 
 #include <alpaka/alpaka.hpp>
+#include <alpaka/onHost/algo/internal/simdDispatch.hpp>
 
-#include <bit>
 #include <chrono>
 #include <iostream>
+#include <type_traits>
 
 namespace haccmkAlpaka
 {
@@ -44,6 +45,7 @@ namespace haccmkAlpaka
         return result;
     }
 
+    template<uint32_t T_concurrencyBytes>
     struct Step10Kernel
     {
         // kernel signature kept identical to the original HACC benchmark
@@ -77,7 +79,7 @@ namespace haccmkAlpaka
                 float zzi = zz[i];
 
                 auto simdGrid = onAcc::SimdAlgo{onAcc::worker::allThreads};
-                move = simdGrid.transformReduce(
+                move = simdGrid.template transformReduce<T_concurrencyBytes>(
                     acc,
                     Vec{n2},
                     move,
@@ -163,19 +165,48 @@ namespace haccmkAlpaka
         onHost::memcpy(queue, dZz, zz);
         onHost::memcpy(queue, dMass, mass);
 
-        auto devProps = devAcc.getDeviceProperties();
-        // 8 is used for GPUs to provide at least frames to each multiprocessor
-        uint32_t suggestedNumFrames = devProps.multiProcessorCount * 8u;
-        // crop to the outer loop count if needed
-        int numeFrames = std::min(n1, static_cast<int>(suggestedNumFrames));
-        uint32_t possibleChunkSize = std::bit_floor(static_cast<uint32_t>(alpaka::divExZero(n1, numeFrames)));
-        uint32_t numElementsPerThread = getNumElemPerThread<float>(devAcc.getApi(), devAcc.getDeviceKind());
-        uint32_t frameExtent = alpaka::divExZero(possibleChunkSize, numElementsPerThread);
-        frameExtent = std::bit_floor(frameExtent);
-        frameExtent = frameExtent < devProps.warpSize ? devProps.warpSize : frameExtent;
-        auto frameSpec = onHost::FrameSpec{numeFrames, static_cast<int>(frameExtent), exec};
+        using DeviceKind = std::decay_t<ALPAKA_TYPEOF(alpaka::getDeviceKind(devAcc))>;
+        constexpr bool isCpuDevice
+            = std::is_same_v<DeviceKind, alpaka::deviceKind::Cpu>
+              || std::is_same_v<DeviceKind, alpaka::deviceKind::NumaCpu>;
+        constexpr bool isIntelGpu = std::is_same_v<DeviceKind, alpaka::deviceKind::IntelGpu>;
 
-        std::cout << "FrameSpec " << frameSpec << std::endl;
+        onHost::internal::SimdPlanOptions planOptions{};
+        planOptions.maxFrames = static_cast<uint64_t>(n1);
+        if constexpr(!isIntelGpu)
+        {
+            uint32_t preferredElementsPerThread = alpaka::getNumElemPerThread<float>(devAcc);
+            if constexpr(isCpuDevice)
+            {
+                // The CPU dispatch pack only instantiates two pipelines; do not select a wider candidate.
+                preferredElementsPerThread = std::min(
+                    preferredElementsPerThread,
+                    alpaka::getArchSimdWidth<float>(devAcc) * 2u);
+            }
+            planOptions.preferredElementsPerThread = preferredElementsPerThread;
+            planOptions.minPreferredFrames = 1u;
+        }
+        auto const plan = onHost::internal::makeSimdKernelPlan<float>(
+            devAcc,
+            exec,
+            alpaka::Vec<int, 1u>{n1},
+            planOptions);
+
+        auto const devProps = devAcc.getDeviceProperties();
+        // The outer loop is one particle per thread. GPUs need roughly eight blocks per SM and a
+        // 32-thread block. Small CPUs use four frames per hardware thread, wide CPUs keep eight;
+        // both use one element per frame.
+        uint64_t const frameFactor = isCpuDevice && devProps.multiProcessorCount < 48u ? 4u : 8u;
+        int const numFrames = std::min(
+            n1,
+            static_cast<int>(static_cast<uint64_t>(devProps.multiProcessorCount) * frameFactor));
+        int const frameExtent = std::min(
+            isCpuDevice ? 1 : 32,
+            static_cast<int>(devProps.maxThreadsPerBlock));
+        auto const frameSpec = onHost::FrameSpec{numFrames, frameExtent, exec};
+
+        std::cout << "FrameSpec " << frameSpec << " concurrencyBytes " << plan.concurrencyBytes << " simdWidth "
+                  << plan.simdWidth << " numPipelines " << plan.numPipelines << std::endl;
 
         float totalTime = 0.f;
 
@@ -189,10 +220,28 @@ namespace haccmkAlpaka
             onHost::wait(devAcc);
             auto start = std::chrono::steady_clock::now();
 
-            auto const haccKernel
-                = KernelBundle{Step10Kernel{}, n1, n2, dXx, dYy, dZz, dMass, dVx2, dVy2, dVz2, fsrmax, mpRsm, fcoeff};
-
-            queue.enqueue(frameSpec, haccKernel);
+            onHost::internal::dispatchSimdKernel<float>(
+                devAcc,
+                plan,
+                [&]<uint32_t T_concurrencyBytes>(auto const&)
+                {
+                    queue.enqueue(
+                        frameSpec,
+                        KernelBundle{
+                            Step10Kernel<T_concurrencyBytes>{},
+                            n1,
+                            n2,
+                            dXx,
+                            dYy,
+                            dZz,
+                            dMass,
+                            dVx2,
+                            dVy2,
+                            dVz2,
+                            fsrmax,
+                            mpRsm,
+                            fcoeff});
+                });
             onHost::wait(devAcc);
             auto end = std::chrono::steady_clock::now();
             auto time = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
