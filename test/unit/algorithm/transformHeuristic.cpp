@@ -830,3 +830,45 @@ TEST_CASE("transformIsCpuKind classifies device kinds", "[transform][heuristic]"
     CHECK(!heuristic::transformIsCpuKind<alpaka::deviceKind::AmdGpu>());
     CHECK(!heuristic::transformIsCpuKind<alpaka::deviceKind::IntelGpu>());
 }
+
+TEST_CASE("matchesTransformTuning enforces forced width and pipes", "[transform][heuristic]")
+{
+    auto const plan = planFor(Vec1u{65536u}, 8u, 4u, 32u, 80u, 1024u, 8u, 4u);
+    auto const& candidate = plan.candidates[plan.selected];
+
+    // No tuning: every candidate matches.
+    heuristic::TransformTuning none{};
+    CHECK(heuristic::matchesTransformTuning(candidate, none));
+
+    // Forced width matching the candidate: match.
+    heuristic::TransformTuning widthMatch{};
+    widthMatch.forceWidth = candidate.simdWidth;
+    CHECK(heuristic::matchesTransformTuning(candidate, widthMatch));
+
+    // Forced width not matching: no match.
+    heuristic::TransformTuning widthMismatch{};
+    widthMismatch.forceWidth = candidate.simdWidth + 1u;
+    CHECK(!heuristic::matchesTransformTuning(candidate, widthMismatch));
+
+    // Forced pipes matching the candidate: match.
+    heuristic::TransformTuning pipesMatch{};
+    pipesMatch.forcePipes = candidate.numPipelines;
+    CHECK(heuristic::matchesTransformTuning(candidate, pipesMatch));
+
+    // Forced pipes not matching: no match.
+    heuristic::TransformTuning pipesMismatch{};
+    pipesMismatch.forcePipes = candidate.numPipelines + 1u;
+    CHECK(!heuristic::matchesTransformTuning(candidate, pipesMismatch));
+
+    // Both forced and both matching: match.
+    heuristic::TransformTuning bothMatch{};
+    bothMatch.forceWidth = candidate.simdWidth;
+    bothMatch.forcePipes = candidate.numPipelines;
+    CHECK(heuristic::matchesTransformTuning(candidate, bothMatch));
+
+    // Both forced, width matches but pipes does not: no match.
+    heuristic::TransformTuning bothMismatch{};
+    bothMismatch.forceWidth = candidate.simdWidth;
+    bothMismatch.forcePipes = candidate.numPipelines + 1u;
+    CHECK(!heuristic::matchesTransformTuning(candidate, bothMismatch));
+}
