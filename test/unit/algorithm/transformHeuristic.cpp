@@ -674,6 +674,10 @@ TEST_CASE("transform preferred elements per thread follows device concurrency", 
     CHECK(heuristic::transformPreferredElementsPerThread(32u, 114u) == 2u);
     CHECK(heuristic::transformPreferredElementsPerThread(32u, 80u) == 2u);
     CHECK(heuristic::transformPreferredElementsPerThread(32u, 68u) == 2u);
+    // The rounding threshold for result=2 is residentThreads > 6144 (2*3*2048/2). At warpSize 32,
+    // 192 CUs give exactly 6144 (no round-up), 193 give 6176 (round-up to 4).
+    CHECK(heuristic::transformPreferredElementsPerThread(32u, 192u) == 2u);
+    CHECK(heuristic::transformPreferredElementsPerThread(32u, 193u) == 4u);
     CHECK(heuristic::transformPreferredElementsPerThread(0u, 0u) == 1u);
 }
 
