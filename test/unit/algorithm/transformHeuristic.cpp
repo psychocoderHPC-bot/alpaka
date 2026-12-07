@@ -872,3 +872,42 @@ TEST_CASE("matchesTransformTuning enforces forced width and pipes", "[transform]
     bothMismatch.forcePipes = candidate.numPipelines + 1u;
     CHECK(!heuristic::matchesTransformTuning(candidate, bothMismatch));
 }
+
+TEST_CASE("transform candidate scan works with 3D extents", "[transform][heuristic]")
+{
+    // The production 3D transform uses 3D extents. The scan must produce valid
+    // candidates for multi-dimensional problems and the frame schedule must
+    // produce valid frame extents and counts in every dimension.
+    Vec3u const extent{64u, 128u, 256u};
+    auto const plan = planFor(extent, 8u, 4u, 1u, 64u, 1024u, 1u, 4u);
+    CHECK(plan.numCandidates > 0u);
+    auto const& selected = plan.candidates[plan.selected];
+    CHECK(selected.simdWidth <= 8u);
+    CHECK(selected.numPipelines >= 1u);
+
+    // The frame schedule must produce valid frame extents in every dimension:
+    // each is a power of two, at least one, and does not exceed the extent.
+    for(uint32_t d = 0u; d < 3u; ++d)
+    {
+        uint32_t const fe = plan.frameExtents[d];
+        uint32_t const nf = plan.numFrames[d];
+        CHECK(fe >= 1u);
+        CHECK(nf >= 1u);
+        CHECK(fe <= extent[d]);
+        CHECK((fe & (fe - 1u)) == 0u);
+    }
+
+    // The GPU path with a schedule factor different from the selection factor
+    // must also produce a valid 3D schedule.
+    auto const gpuPlan = planFor(extent, 4u, 4u, 32u, 132u, 1024u, 16u, 2u, {}, 4u);
+    CHECK(gpuPlan.numCandidates > 0u);
+    for(uint32_t d = 0u; d < 3u; ++d)
+    {
+        uint32_t const fe = gpuPlan.frameExtents[d];
+        uint32_t const nf = gpuPlan.numFrames[d];
+        CHECK(fe >= 1u);
+        CHECK(nf >= 1u);
+        CHECK(fe <= extent[d]);
+        CHECK((fe & (fe - 1u)) == 0u);
+    }
+}
