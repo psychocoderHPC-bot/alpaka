@@ -17,7 +17,10 @@ using namespace alpaka;
 namespace
 {
     using Vec1u = Vec<uint32_t, 1>;
+    using Vec2u = Vec<uint32_t, 2>;
     using Vec3u = Vec<uint32_t, 3>;
+    using Vec1u64 = Vec<uint64_t, 1>;
+    using Vec2u64 = Vec<uint64_t, 2>;
     using Vec3u64 = Vec<uint64_t, 3>;
 
     namespace heuristic = alpaka::onHost::internal;
@@ -939,4 +942,23 @@ TEST_CASE("transform scan handles single-width and single-pipeline configuration
     CHECK(minSel.simdWidth == 1u);
     CHECK(minSel.numPipelines == 1u);
     CHECK(minSel.elementsPerThread == 1u);
+}
+
+TEST_CASE("totalElementCount saturates instead of wrapping", "[transform][heuristic]")
+{
+    constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+
+    // 1D: exact product.
+    CHECK(heuristic::totalElementCount(Vec1u{1024u}) == 1024u);
+    // 2D: exact product.
+    CHECK(heuristic::totalElementCount(Vec2u{64u, 256u}) == 16384u);
+    // 3D: exact product.
+    CHECK(heuristic::totalElementCount(Vec3u{64u, 128u, 256u}) == 2'097'152u);
+
+    // Overflow: the product must saturate at max, not wrap to zero.
+    CHECK(heuristic::totalElementCount(Vec1u64{max}) == max);
+    CHECK(heuristic::totalElementCount(Vec2u64{max, 2u}) == max);
+    CHECK(heuristic::totalElementCount(Vec3u64{max, 2u, 3u}) == max);
+    // A dimension of one leaves the product unchanged.
+    CHECK(heuristic::totalElementCount(Vec2u{1u, 4096u}) == 4096u);
 }
