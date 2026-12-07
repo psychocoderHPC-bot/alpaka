@@ -192,6 +192,8 @@ TEST_CASE("transform pipeline clamp keeps the ladder range", "[transform][heuris
 {
     STATIC_REQUIRE(heuristic::clampTransformPipelines(0u) == 1u);
     STATIC_REQUIRE(heuristic::clampTransformPipelines(1u) == 1u);
+    // The upper clamp is inclusive: 64 passes through, 65 is clamped down.
+    STATIC_REQUIRE(heuristic::clampTransformPipelines(64u) == 64u);
     STATIC_REQUIRE(heuristic::clampTransformPipelines(65u) == heuristic::transformMaxPipelines);
     STATIC_REQUIRE(
         heuristic::clampTransformPipelines(std::numeric_limits<uint32_t>::max()) == heuristic::transformMaxPipelines);
