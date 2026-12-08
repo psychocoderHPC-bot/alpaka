@@ -1,0 +1,765 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Derived from the user-provided alpaka port of miniBUDE and from
+// UoB-HPC/miniBUDE (https://github.com/UoB-HPC/miniBUDE) at commit
+// 2b23c27e80792f48fdf12a3ed232620160979e4c.
+// Original miniBUDE is Copyright (c) 2017-2024 University of Bristol and
+// contributors and is distributed under the Apache-2.0 license.
+// Modifications for alpaka 3.x, runtime backend selection and the alpaka
+// benchmark build were made for the alpaka repository.
+//
+// miniBUDE scores the poses of a small molecule against a protein. One SIMD lane
+// scores one pose and alpaka selects the SIMD width for the target. The kernel
+// follows the arithmetic of upstream src/serial/fasten.hpp so the reference
+// energy validation is directly comparable.
+
+#include <alpaka/alpaka.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <numeric>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace fs = std::filesystem;
+namespace onHost = alpaka::onHost;
+
+namespace
+{
+    constexpr double diffTolerancePct = 0.025;
+    constexpr std::size_t warmupIterations = 2;
+
+    // XXX do not use packed: NVIDIA faults on misaligned access, alignas(16) allows 128-bit loads on CPUs.
+    struct alignas(16) Atom
+    {
+        float x, y, z;
+        std::int32_t type;
+    };
+
+    struct alignas(16) FFParams
+    {
+        std::int32_t hbtype;
+        float radius, hphb, elsc;
+    };
+
+    static_assert(sizeof(Atom) == 16);
+    static_assert(sizeof(FFParams) == 16);
+
+    struct BackendSelector
+    {
+        std::string api;
+        std::string deviceKind;
+        std::string executor;
+        std::string raw;
+        bool autoSelect = true;
+    };
+
+    struct Config
+    {
+        fs::path deck;
+        std::size_t iterations = 8;
+        std::size_t nposes = 0; // 0 => all poses in the deck
+        std::size_t device = 0;
+        bool csv = false;
+        bool list = false;
+        bool help = false;
+        BackendSelector backend;
+    };
+
+    struct Problem
+    {
+        std::vector<Atom> ligand;
+        std::vector<Atom> protein;
+        std::vector<FFParams> forceField;
+        std::array<std::vector<float>, 6> poses;
+        std::vector<float> reference;
+        std::size_t nposes = 0;
+        std::size_t natlig = 0;
+        std::size_t natpro = 0;
+    };
+
+    // Backends are enumerated at compile time from the enabled device
+    // specifications and executors. alpaka filters unsupported executor/device
+    // pairs, so this list contains only combinations that can actually run.
+    // host:numaCpu is included when hwloc is available.
+    constexpr auto selectableBackends
+        = onHost::createBackendList(onHost::enabledDeviceSpecs, alpaka::exec::enabledExecutors);
+
+    std::string toLower(std::string value)
+    {
+        std::transform(
+            value.begin(),
+            value.end(),
+            value.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return value;
+    }
+
+    bool nameEquals(std::string const& lhs, std::string const& rhs)
+    {
+        return toLower(lhs) == toLower(rhs);
+    }
+
+    template<typename T_Tag>
+    std::string canonicalName(T_Tag const& tag)
+    {
+        std::string name = tag.getName();
+        if(!name.empty())
+            name.front() = static_cast<char>(std::tolower(static_cast<unsigned char>(name.front())));
+        return name;
+    }
+
+    template<typename T_Backend>
+    std::string backendLabel(T_Backend const& backend)
+    {
+        return canonicalName(alpaka::getApi(backend)) + ":" + canonicalName(alpaka::getDeviceKind(backend)) + ":"
+               + canonicalName(alpaka::getExecutor(backend));
+    }
+
+    bool matchesBackend(BackendSelector const& selector, auto const& backend)
+    {
+        if(selector.autoSelect)
+            return true;
+        return (selector.api.empty() || nameEquals(selector.api, canonicalName(alpaka::getApi(backend))))
+               && (selector.deviceKind.empty()
+                   || nameEquals(selector.deviceKind, canonicalName(alpaka::getDeviceKind(backend))))
+               && (selector.executor.empty()
+                   || nameEquals(selector.executor, canonicalName(alpaka::getExecutor(backend))));
+    }
+
+    std::vector<std::string> splitBackendSelector(std::string const& value)
+    {
+        std::vector<std::string> fields;
+        std::size_t start = 0;
+        while(true)
+        {
+            auto const separator = value.find(':', start);
+            fields.push_back(
+                value.substr(start, separator == std::string::npos ? std::string::npos : separator - start));
+            if(separator == std::string::npos)
+                break;
+            start = separator + 1;
+        }
+        return fields;
+    }
+
+    BackendSelector parseBackendSelector(std::string const& value)
+    {
+        if(nameEquals(value, "auto"))
+        {
+            BackendSelector selector;
+            selector.raw = value;
+            selector.autoSelect = true;
+            return selector;
+        }
+        auto const fields = splitBackendSelector(value);
+        if(fields.size() > 3)
+            throw std::runtime_error(
+                "Invalid --backend selector '" + value + "': expected api[:deviceKind[:executor]]");
+        for(auto const& field : fields)
+            if(field.empty())
+                throw std::runtime_error("Invalid --backend selector '" + value + "': empty field");
+
+        BackendSelector selector;
+        selector.api = fields[0];
+        if(fields.size() > 1)
+            selector.deviceKind = fields[1];
+        if(fields.size() > 2)
+            selector.executor = fields[2];
+        selector.raw = value;
+        selector.autoSelect = false;
+        return selector;
+    }
+
+    std::size_t parseSize(std::string const& value, char const* option)
+    {
+        if(value.empty() || value.front() == '+' || value.front() == '-')
+            throw std::runtime_error(std::string("Malformed integer for ") + option + ": '" + value + "'");
+        std::size_t parsed = 0;
+        auto const [end, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+        if(ec == std::errc::result_out_of_range)
+            throw std::runtime_error(std::string("Integer out of range for ") + option + ": '" + value + "'");
+        if(ec != std::errc{} || end != value.data() + value.size())
+            throw std::runtime_error(std::string("Malformed integer for ") + option + ": '" + value + "'");
+        return parsed;
+    }
+
+    // One SIMD lane scores one pose. alpaka selects the SIMD width for the target.
+    struct ScorePose
+    {
+        Atom const* ligand;
+        Atom const* protein;
+        FFParams const* forceField;
+        std::size_t ligandCount, proteinCount;
+
+        template<alpaka::concepts::Simd Pack>
+        ALPAKA_FN_ACC Pack operator()(
+            Pack const& ax,
+            Pack const& ay,
+            Pack const& az,
+            Pack const& tx,
+            Pack const& ty,
+            Pack const& tz) const
+        {
+            namespace math = alpaka::math;
+            auto const sx = math::sin(ax), cx = math::cos(ax);
+            auto const sy = math::sin(ay), cy = math::cos(ay);
+            auto const sz = math::sin(az), cz = math::cos(az);
+            auto const r00 = cy * cz, r01 = sx * sy * cz - cx * sz, r02 = cx * sy * cz + sx * sz;
+            auto const r10 = cy * sz, r11 = sx * sy * sz + cx * cz, r12 = cx * sy * sz - sx * cz;
+            auto const r20 = -sy, r21 = sx * cy, r22 = cx * cy;
+
+            auto energy = Pack::fill(0.f);
+            for(std::size_t i = 0; i < ligandCount; ++i)
+            {
+                auto const l = ligand[i];
+                auto const lf = forceField[l.type];
+                auto const x = tx + r00 * l.x + r01 * l.y + r02 * l.z;
+                auto const y = ty + r10 * l.x + r11 * l.y + r12 * l.z;
+                auto const z = tz + r20 * l.x + r21 * l.y + r22 * l.z;
+                for(std::size_t j = 0; j < proteinCount; ++j)
+                {
+                    auto const p = protein[j];
+                    auto const pf = forceField[p.type];
+                    auto const dx = x - p.x, dy = y - p.y, dz = z - p.z;
+                    auto const distance = math::sqrt(dx * dx + dy * dy + dz * dz);
+                    float const radius = lf.radius + pf.radius;
+                    auto const gap = distance - radius;
+                    auto const overlap = gap < 0.f;
+
+                    constexpr float hardness = 38.f;
+                    alpaka::where(overlap, energy) += (1.f - distance * (1.f / radius)) * (2.f * hardness);
+
+                    float const cutoff = lf.hbtype == 'F' && pf.hbtype == 'F' ? 4.f : 2.f;
+                    auto weight = 1.f - gap * (1.f / cutoff);
+                    alpaka::where(overlap, weight) = 1.f;
+                    auto charge = weight * (lf.elsc * pf.elsc);
+                    if(lf.hbtype == 'E' || pf.hbtype == 'E')
+                        charge = -math::abs(charge);
+                    alpaka::where(gap < cutoff, energy) += charge * 45.f;
+
+                    if(pf.hphb != 0.f && (pf.hphb < 0.f || lf.hphb < 0.f))
+                    {
+                        float const range = pf.hphb < 0.f && lf.hphb < 0.f ? 5.5f : 1.f;
+                        float const strength = (pf.hphb < 0.f && lf.hphb > 0.f ? -pf.hphb : pf.hphb)
+                                               + (pf.hphb > 0.f && lf.hphb < 0.f ? -lf.hphb : lf.hphb);
+                        auto fade = 1.f - gap * (1.f / range);
+                        alpaka::where(overlap, fade) = 1.f;
+                        alpaka::where(gap < range, energy) += fade * strength;
+                    }
+                }
+            }
+            return energy * 0.5f;
+        }
+    };
+
+    template<class T>
+    std::vector<T> readBinary(fs::path const& path)
+    {
+        std::ifstream input(path, std::ios::binary | std::ios::ate);
+        if(!input)
+            throw std::runtime_error("Cannot open " + path.string());
+        auto const bytes = static_cast<std::streamoff>(input.tellg());
+        if(bytes <= 0 || bytes % static_cast<std::streamoff>(sizeof(T)) != 0)
+            throw std::runtime_error("Missing, empty or truncated deck file: " + path.string());
+        std::vector<T> values(static_cast<std::size_t>(bytes) / sizeof(T));
+        input.seekg(0);
+        if(!input.read(reinterpret_cast<char*>(values.data()), bytes))
+            throw std::runtime_error("Failed to read " + path.string());
+        return values;
+    }
+
+    Problem loadProblem(fs::path const& deck, std::size_t requestedPoses)
+    {
+        Problem problem;
+        problem.ligand = readBinary<Atom>(deck / "ligand.in");
+        problem.protein = readBinary<Atom>(deck / "protein.in");
+        problem.forceField = readBinary<FFParams>(deck / "forcefield.in");
+
+        auto const rawPoses = readBinary<float>(deck / "poses.in");
+        if(rawPoses.size() % 6 != 0)
+            throw std::runtime_error("Pose file must have six equally sized coordinate arrays");
+        std::size_t const maxPoses = rawPoses.size() / 6;
+        problem.nposes = requestedPoses == 0 ? maxPoses : requestedPoses;
+        if(problem.nposes > maxPoses)
+            throw std::runtime_error(
+                "Requested poses (" + std::to_string(problem.nposes) + ") exceed deck maximum ("
+                + std::to_string(maxPoses) + ")");
+
+        for(std::size_t k = 0; k < 6; ++k)
+            problem.poses[k].assign(
+                rawPoses.begin() + static_cast<std::ptrdiff_t>(k * maxPoses),
+                rawPoses.begin() + static_cast<std::ptrdiff_t>(k * maxPoses + problem.nposes));
+
+        std::ifstream input(deck / "ref_energies.out");
+        if(!input)
+            throw std::runtime_error("Cannot open " + (deck / "ref_energies.out").string());
+        for(std::string line; std::getline(input, line);)
+            problem.reference.push_back(std::stof(line));
+        if(problem.reference.size() < problem.nposes)
+            throw std::runtime_error("Fewer reference energies than requested poses");
+
+        problem.natlig = problem.ligand.size();
+        problem.natpro = problem.protein.size();
+
+        for(auto const* atoms : {&problem.ligand, &problem.protein})
+            for(Atom const& atom : *atoms)
+                if(atom.type < 0 || static_cast<std::size_t>(atom.type) >= problem.forceField.size())
+                    throw std::runtime_error("Invalid force-field index in atom deck");
+
+        return problem;
+    }
+
+    using Clock = std::chrono::high_resolution_clock;
+
+    double elapsedMs(Clock::time_point const& start, Clock::time_point const& end)
+    {
+        return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count()) * 1e-6;
+    }
+
+    struct Metrics
+    {
+        double sumMs = 0.0;
+        double avgMs = 0.0;
+        double minMs = 0.0;
+        double maxMs = 0.0;
+        double stdDevMs = 0.0;
+        double gflops = 0.0;
+        double gfinsts = 0.0;
+        double gigaInteractions = 0.0;
+        double maxDiffPct = 0.0;
+        std::size_t skipped = 0;
+        std::size_t failed = 0;
+        bool valid = false;
+    };
+
+    Metrics summarise(std::vector<double> const& samples, Problem const& problem, std::vector<float> const& actual)
+    {
+        if(samples.empty())
+            throw std::runtime_error("No measured kernel iterations");
+
+        Metrics metrics;
+        metrics.sumMs = std::accumulate(samples.begin(), samples.end(), 0.0);
+        metrics.avgMs = metrics.sumMs / static_cast<double>(samples.size());
+        auto const minmax = std::minmax_element(samples.begin(), samples.end());
+        metrics.minMs = *minmax.first;
+        metrics.maxMs = *minmax.second;
+        double variance = std::accumulate(
+            samples.begin(),
+            samples.end(),
+            0.0,
+            [&](double accumulator, double value)
+            { return accumulator + (value - metrics.avgMs) * (value - metrics.avgMs); });
+        metrics.stdDevMs = std::sqrt(variance / static_cast<double>(samples.size()));
+
+        // Energy validation, identical to upstream main.cpp validate()/difference().
+        for(std::size_t i = 0; i < actual.size(); ++i)
+        {
+            float const ref = problem.reference[i];
+            float const value = actual[i];
+            if(std::fabs(ref) < 1.0f && std::fabs(value) < 1.0f)
+            {
+                ++metrics.skipped;
+                continue;
+            }
+            // Preserve the upstream signed denominator, including for negative references.
+            double const diff = std::fabs(double(ref) - value) / ref;
+            metrics.maxDiffPct = std::max(metrics.maxDiffPct, 100.0 * diff);
+            if(100.0 * diff > diffTolerancePct)
+            {
+                if(metrics.failed < 8)
+                    std::cerr << "pose " << i << ": actual=" << value << " expected=" << ref
+                              << " difference=" << 100.0 * diff << "%\n";
+                ++metrics.failed;
+            }
+        }
+        metrics.valid = metrics.maxDiffPct < diffTolerancePct;
+        return metrics;
+    }
+
+    void printHelp()
+    {
+        std::cout << "Usage: miniBUDE --deck DIR [options]\n\n"
+                  << "Commands:\n"
+                  << "  -h --help              Print this message\n"
+                  << "  -l --list              List compiled backends and their devices\n\n"
+                  << "Options:\n"
+                  << "     --deck DIR          miniBUDE input deck directory\n"
+                  << "  -i --iter N            Measured kernel launches (default 8)\n"
+                  << "  -n --poses N           Score only N poses, 0 means all deck poses (default 0)\n"
+                  << "  -d --device N          Local device index within each selected backend (default 0)\n"
+                  << "     --csv               Print results as CSV\n"
+                  << "     --backend SELECTOR  auto or api[:deviceKind[:executor]] (default auto)\n\n"
+                  << "A partial selector runs every matching compiled backend in sequence.\n"
+                  << "The auto backend runs every compiled backend with an available device.\n"
+                  << "alpaka selects the SIMD width automatically; --ppwi and --wgsize are not supported.\n";
+    }
+
+    template<typename T_Device, typename T_Exec>
+    int runBenchmark(
+        T_Device& device,
+        T_Exec exec,
+        Config const& config,
+        Problem const& problem,
+        std::string const& backendLabel,
+        bool printCsvHeader)
+    {
+        auto queue = device.makeQueue();
+
+        auto const contextStart = Clock::now();
+
+        auto ligandHost = onHost::allocHost<Atom>(problem.ligand.size());
+        auto proteinHost = onHost::allocHost<Atom>(problem.protein.size());
+        auto forceFieldHost = onHost::allocHost<FFParams>(problem.forceField.size());
+        std::copy(problem.ligand.begin(), problem.ligand.end(), ligandHost.data());
+        std::copy(problem.protein.begin(), problem.protein.end(), proteinHost.data());
+        std::copy(problem.forceField.begin(), problem.forceField.end(), forceFieldHost.data());
+
+        auto pose0Host = onHost::allocHost<float>(problem.nposes);
+        auto pose1Host = onHost::allocHost<float>(problem.nposes);
+        auto pose2Host = onHost::allocHost<float>(problem.nposes);
+        auto pose3Host = onHost::allocHost<float>(problem.nposes);
+        auto pose4Host = onHost::allocHost<float>(problem.nposes);
+        auto pose5Host = onHost::allocHost<float>(problem.nposes);
+        std::copy(problem.poses[0].begin(), problem.poses[0].end(), pose0Host.data());
+        std::copy(problem.poses[1].begin(), problem.poses[1].end(), pose1Host.data());
+        std::copy(problem.poses[2].begin(), problem.poses[2].end(), pose2Host.data());
+        std::copy(problem.poses[3].begin(), problem.poses[3].end(), pose3Host.data());
+        std::copy(problem.poses[4].begin(), problem.poses[4].end(), pose4Host.data());
+        std::copy(problem.poses[5].begin(), problem.poses[5].end(), pose5Host.data());
+
+        auto ligandDevice = onHost::allocLike(device, ligandHost);
+        auto proteinDevice = onHost::allocLike(device, proteinHost);
+        auto forceFieldDevice = onHost::allocLike(device, forceFieldHost);
+        auto pose0Device = onHost::allocLike(device, pose0Host);
+        auto pose1Device = onHost::allocLike(device, pose1Host);
+        auto pose2Device = onHost::allocLike(device, pose2Host);
+        auto pose3Device = onHost::allocLike(device, pose3Host);
+        auto pose4Device = onHost::allocLike(device, pose4Host);
+        auto pose5Device = onHost::allocLike(device, pose5Host);
+        auto energiesDevice = onHost::allocLike(device, pose0Host);
+
+        onHost::memcpy(queue, ligandDevice, ligandHost);
+        onHost::memcpy(queue, proteinDevice, proteinHost);
+        onHost::memcpy(queue, forceFieldDevice, forceFieldHost);
+        onHost::memcpy(queue, pose0Device, pose0Host);
+        onHost::memcpy(queue, pose1Device, pose1Host);
+        onHost::memcpy(queue, pose2Device, pose2Host);
+        onHost::memcpy(queue, pose3Device, pose3Host);
+        onHost::memcpy(queue, pose4Device, pose4Host);
+        onHost::memcpy(queue, pose5Device, pose5Host);
+        onHost::wait(queue);
+
+        auto const contextEnd = Clock::now();
+        double const contextMs = elapsedMs(contextStart, contextEnd);
+
+        auto const scorePose = ScorePose{
+            ligandDevice.data(),
+            proteinDevice.data(),
+            forceFieldDevice.data(),
+            problem.ligand.size(),
+            problem.protein.size()};
+
+        for(std::size_t i = 0; i < warmupIterations; ++i)
+        {
+            onHost::transform(
+                queue,
+                exec,
+                energiesDevice,
+                scorePose,
+                pose0Device,
+                pose1Device,
+                pose2Device,
+                pose3Device,
+                pose4Device,
+                pose5Device);
+            onHost::wait(queue);
+        }
+
+        std::vector<double> samples;
+        samples.reserve(config.iterations);
+        for(std::size_t i = 0; i < config.iterations; ++i)
+        {
+            auto const start = Clock::now();
+            onHost::transform(
+                queue,
+                exec,
+                energiesDevice,
+                scorePose,
+                pose0Device,
+                pose1Device,
+                pose2Device,
+                pose3Device,
+                pose4Device,
+                pose5Device);
+            onHost::wait(queue);
+            auto const end = Clock::now();
+            samples.push_back(elapsedMs(start, end));
+        }
+
+        auto energiesHost = onHost::allocHost<float>(problem.nposes);
+        onHost::memcpy(queue, energiesHost, energiesDevice);
+        onHost::wait(queue);
+        std::vector<float> actual(energiesHost.data(), energiesHost.data() + problem.nposes);
+
+        Metrics metrics = summarise(samples, problem, actual);
+
+        // Effective ppwi is one: one SIMD lane scores one pose, so the per-pose math and its op count are unchanged.
+        double const runtime = metrics.avgMs * 1e-3;
+        double const opsPerPose
+            = 28.0 + static_cast<double>(problem.natlig) * (20.0 + 40.0 * static_cast<double>(problem.natpro));
+        double const totalOps = static_cast<double>(problem.nposes) * opsPerPose;
+        double const totalFinsts = 25.0 * static_cast<double>(problem.natpro) * static_cast<double>(problem.natlig)
+                                   * static_cast<double>(problem.nposes);
+        double const interactions = static_cast<double>(problem.nposes) * static_cast<double>(problem.natlig)
+                                    * static_cast<double>(problem.natpro);
+        metrics.gflops = totalOps / runtime / 1e9;
+        metrics.gfinsts = totalFinsts / runtime / 1e9;
+        metrics.gigaInteractions = interactions / runtime / 1e9;
+
+        if(config.csv)
+        {
+            if(printCsvHeader)
+                std::cout << "backend,device,poses,iterations,context_ms,sum_ms,avg_ms,min_ms,max_ms,stddev_ms,"
+                             "interactions/s,gflops/s,gfinst/s,valid,max_diff_pct\n";
+            std::cout << backendLabel << ',' << config.device << ',' << problem.nposes << ',' << config.iterations
+                      << ',' << std::fixed << std::setprecision(6) << contextMs << ',' << std::setprecision(6)
+                      << metrics.sumMs << ',' << metrics.avgMs << ',' << metrics.minMs << ',' << metrics.maxMs << ','
+                      << metrics.stdDevMs << ',' << metrics.gigaInteractions * 1e9 << ',' << metrics.gflops << ','
+                      << metrics.gfinsts << ',' << (metrics.valid ? "true" : "false") << ',' << metrics.maxDiffPct
+                      << '\n';
+        }
+        else
+        {
+            std::ostringstream rawIterations;
+            rawIterations << std::setprecision(6);
+            for(std::size_t i = 0; i < samples.size(); ++i)
+                rawIterations << (i == 0 ? "" : ",") << samples[i];
+
+            std::cout << std::fixed << std::setprecision(6) << "backend: " << backendLabel << '\n'
+                      << "device: " << config.device << '\n'
+                      << "poses: " << problem.nposes << '\n'
+                      << "iterations: " << config.iterations << '\n'
+                      << "context_ms: " << contextMs << '\n'
+                      << "raw_iterations: [" << rawIterations.str() << "]\n"
+                      << "sum_ms: " << metrics.sumMs << '\n'
+                      << "avg_ms: " << metrics.avgMs << '\n'
+                      << "min_ms: " << metrics.minMs << '\n'
+                      << "max_ms: " << metrics.maxMs << '\n'
+                      << "stddev_ms: " << metrics.stdDevMs << '\n'
+                      << "giga_interactions/s: " << metrics.gigaInteractions << '\n'
+                      << "gflop/s: " << metrics.gflops << '\n'
+                      << "gfinst/s: " << metrics.gfinsts << '\n';
+        }
+
+        std::ostream& validityStream = config.csv ? std::cerr : std::cout;
+        validityStream << (metrics.valid ? "PASS" : "FAIL") << "  poses=" << actual.size()
+                       << "  skipped_below_one=" << metrics.skipped << "  above_tolerance=" << metrics.failed
+                       << "  max_difference=" << metrics.maxDiffPct << "%\n";
+
+        return metrics.valid ? 0 : 1;
+    }
+
+    void listDevices()
+    {
+        std::cout << "backends:\n";
+        std::apply(
+            [](auto const&... backend)
+            {
+                auto printBackend = [](auto const& b)
+                {
+                    auto deviceSelector = onHost::makeDeviceSelector(onHost::makeDeviceSpec(b));
+                    auto const count = deviceSelector.getDeviceCount();
+                    auto const label = backendLabel(b);
+                    if(count == 0)
+                    {
+                        std::cout << "  " << label << " (no devices)\n";
+                        return;
+                    }
+                    for(std::uint32_t i = 0; i < count; ++i)
+                        std::cout << "  " << label << ' ' << i << ": " << deviceSelector.makeDevice(i).getName()
+                                  << '\n';
+                };
+                (printBackend(backend), ...);
+            },
+            selectableBackends);
+    }
+
+    int runSelection(BackendSelector selector, Config const& config, Problem const& problem)
+    {
+        std::size_t matched = 0;
+        int result = 0;
+        bool printCsvHeader = true;
+        std::vector<std::string> available;
+
+        std::apply(
+            [&](auto const&... backend)
+            {
+                auto runIfMatch = [&](auto const& b)
+                {
+                    available.push_back(backendLabel(b));
+                    if(!matchesBackend(selector, b))
+                        return;
+                    auto deviceSelector = onHost::makeDeviceSelector(onHost::makeDeviceSpec(b));
+                    auto const count = deviceSelector.getDeviceCount();
+                    if(selector.autoSelect && count == 0)
+                        return;
+                    ++matched;
+                    if(count == 0)
+                    {
+                        std::cerr << "miniBUDE: " << backendLabel(b) << " has no available device\n";
+                        result = std::max(result, 2);
+                        return;
+                    }
+                    if(config.device >= count)
+                    {
+                        std::cerr << "miniBUDE: " << backendLabel(b) << ": device index " << config.device
+                                  << " is out of range (" << count << " available)\n";
+                        result = std::max(result, 2);
+                        return;
+                    }
+                    auto device = deviceSelector.makeDevice(static_cast<std::uint32_t>(config.device));
+                    result = std::max(
+                        result,
+                        runBenchmark(
+                            device,
+                            alpaka::getExecutor(b),
+                            config,
+                            problem,
+                            backendLabel(b),
+                            printCsvHeader));
+                    printCsvHeader = false;
+                };
+                (runIfMatch(backend), ...);
+            },
+            selectableBackends);
+
+        if(matched == 0)
+        {
+            if(selector.autoSelect)
+                throw std::runtime_error("No compiled backend has an available device");
+            std::ostringstream message;
+            message << "No backend matches '" << selector.raw << "'. Available:";
+            for(auto const& label : available)
+                message << ' ' << label;
+            throw std::runtime_error(message.str());
+        }
+        return result;
+    }
+
+    Config parseArguments(int argc, char** argv)
+    {
+        Config config;
+        for(int i = 1; i < argc; ++i)
+        {
+            std::string arg = argv[i];
+            std::string inlineValue;
+            bool hasInlineValue = false;
+            if(arg.rfind("--", 0) == 0)
+            {
+                auto const separator = arg.find('=');
+                if(separator != std::string::npos)
+                {
+                    inlineValue = arg.substr(separator + 1);
+                    arg = arg.substr(0, separator);
+                    hasInlineValue = true;
+                }
+            }
+
+            auto value = [&]() -> std::string
+            {
+                if(hasInlineValue)
+                    return inlineValue;
+                if(i + 1 >= argc)
+                    throw std::runtime_error("Missing value for option " + arg);
+                return argv[++i];
+            };
+
+            if(arg == "-h" || arg == "--help")
+            {
+                config.help = true;
+            }
+            else if(arg == "-l" || arg == "--list" || arg == "list")
+            {
+                config.list = true;
+            }
+            else if(arg == "--csv")
+            {
+                config.csv = true;
+            }
+            else if(arg == "--deck")
+            {
+                config.deck = value();
+            }
+            else if(arg == "-i" || arg == "--iter")
+            {
+                config.iterations = parseSize(value(), "--iter");
+            }
+            else if(arg == "-n" || arg == "--poses")
+            {
+                config.nposes = parseSize(value(), "--poses");
+            }
+            else if(arg == "-d" || arg == "--device")
+            {
+                config.device = parseSize(value(), "--device");
+            }
+            else if(arg == "--backend")
+            {
+                config.backend = parseBackendSelector(value());
+            }
+            else if(arg == "-p" || arg == "--ppwi" || arg == "-w" || arg == "--wgsize")
+            {
+                throw std::runtime_error(
+                    "alpaka selects the SIMD width automatically; --ppwi/--wgsize are unsupported");
+            }
+            else
+            {
+                throw std::runtime_error("Unrecognized argument '" + arg + "' (try '--help')");
+            }
+        }
+
+        if(config.iterations == 0)
+            throw std::runtime_error("--iter must be greater than zero");
+        if(config.deck.empty() && !config.help && !config.list)
+            throw std::runtime_error("--deck is required (try '--help')");
+
+        return config;
+    }
+} // namespace
+
+int main(int argc, char** argv)
+try
+{
+    Config config = parseArguments(argc, argv);
+    if(config.help)
+    {
+        printHelp();
+        return 0;
+    }
+    if(config.list)
+    {
+        listDevices();
+        return 0;
+    }
+
+    Problem problem = loadProblem(config.deck, config.nposes);
+    return runSelection(config.backend, config, problem);
+}
+catch(std::exception const& error)
+{
+    std::cerr << "miniBUDE: " << error.what() << '\n';
+    return 2;
+}
