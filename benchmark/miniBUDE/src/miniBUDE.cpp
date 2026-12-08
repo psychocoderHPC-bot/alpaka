@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -31,7 +32,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <variant>
+#include <tuple>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -58,14 +59,13 @@ namespace
     static_assert(sizeof(Atom) == 16);
     static_assert(sizeof(FFParams) == 16);
 
-    enum class Backend
+    struct BackendSelector
     {
-        Auto,
-        Cpu,
-        Omp,
-        Cuda,
-        Hip,
-        Sycl
+        std::string api;
+        std::string deviceKind;
+        std::string executor;
+        std::string raw;
+        bool autoSelect = true;
     };
 
     struct Config
@@ -77,7 +77,7 @@ namespace
         bool csv = false;
         bool list = false;
         bool help = false;
-        Backend backend = Backend::Auto;
+        BackendSelector backend;
     };
 
     struct Problem
@@ -92,41 +92,122 @@ namespace
         std::size_t natpro = 0;
     };
 
-    char const* backendName(Backend backend)
+    // Backends are enumerated at compile time from the enabled device
+    // specifications and executors. alpaka filters unsupported executor/device
+    // pairs, so this list contains only combinations that can actually run.
+    constexpr auto selectableDeviceSpecs = alpaka::meta::filter(
+        [](auto spec) constexpr { return !(spec.getDeviceKind() == alpaka::deviceKind::numaCpu); },
+        onHost::enabledDeviceSpecs);
+
+    constexpr auto selectableBackends
+        = onHost::createBackendList(selectableDeviceSpecs, alpaka::exec::enabledExecutors);
+
+    std::string toLower(std::string value)
     {
-        switch(backend)
-        {
-        case Backend::Auto:
-            return "auto";
-        case Backend::Cpu:
-            return "cpu";
-        case Backend::Omp:
-            return "omp";
-        case Backend::Cuda:
-            return "cuda";
-        case Backend::Hip:
-            return "hip";
-        case Backend::Sycl:
-            return "sycl";
-        }
-        return "unknown";
+        std::transform(
+            value.begin(),
+            value.end(),
+            value.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return value;
     }
 
-    std::optional<Backend> parseBackend(std::string const& value)
+    bool nameEquals(std::string const& lhs, std::string const& rhs)
     {
-        if(value == "auto")
-            return Backend::Auto;
-        if(value == "cpu")
-            return Backend::Cpu;
-        if(value == "omp")
-            return Backend::Omp;
-        if(value == "cuda")
-            return Backend::Cuda;
-        if(value == "hip")
-            return Backend::Hip;
-        if(value == "sycl")
-            return Backend::Sycl;
-        return std::nullopt;
+        return toLower(lhs) == toLower(rhs);
+    }
+
+    template<typename T_Tag>
+    std::string canonicalName(T_Tag const& tag)
+    {
+        std::string name = tag.getName();
+        if(!name.empty())
+            name.front() = static_cast<char>(std::tolower(static_cast<unsigned char>(name.front())));
+        return name;
+    }
+
+    template<typename T_Backend>
+    std::string backendLabel(T_Backend const& backend)
+    {
+        return canonicalName(alpaka::getApi(backend)) + ":" + canonicalName(alpaka::getDeviceKind(backend)) + ":"
+               + canonicalName(alpaka::getExecutor(backend));
+    }
+
+    bool matchesBackend(BackendSelector const& selector, auto const& backend)
+    {
+        if(selector.autoSelect)
+            return false;
+        return (selector.api.empty() || nameEquals(selector.api, canonicalName(alpaka::getApi(backend))))
+               && (selector.deviceKind.empty()
+                   || nameEquals(selector.deviceKind, canonicalName(alpaka::getDeviceKind(backend))))
+               && (selector.executor.empty()
+                   || nameEquals(selector.executor, canonicalName(alpaka::getExecutor(backend))));
+    }
+
+    BackendSelector makeSelector(std::string api, std::string deviceKind, std::string executor, std::string raw = {})
+    {
+        BackendSelector selector;
+        selector.api = std::move(api);
+        selector.deviceKind = std::move(deviceKind);
+        selector.executor = std::move(executor);
+        selector.raw = std::move(raw);
+        selector.autoSelect = false;
+        return selector;
+    }
+
+    std::vector<std::string> splitBackendSelector(std::string const& value)
+    {
+        std::vector<std::string> fields;
+        std::size_t start = 0;
+        while(true)
+        {
+            auto const separator = value.find(':', start);
+            fields.push_back(
+                value.substr(start, separator == std::string::npos ? std::string::npos : separator - start));
+            if(separator == std::string::npos)
+                break;
+            start = separator + 1;
+        }
+        return fields;
+    }
+
+    BackendSelector parseBackendSelector(std::string const& value)
+    {
+        if(nameEquals(value, "auto"))
+        {
+            BackendSelector selector;
+            selector.raw = value;
+            selector.autoSelect = true;
+            return selector;
+        }
+        if(nameEquals(value, "cpu"))
+            return makeSelector("host", "cpu", "cpuSerial", value);
+        if(nameEquals(value, "omp"))
+            return makeSelector("host", "cpu", "cpuOmpBlocks", value);
+        if(nameEquals(value, "cuda"))
+            return makeSelector("cuda", "nvidiaGpu", "gpuCuda", value);
+        if(nameEquals(value, "hip"))
+            return makeSelector("hip", "amdGpu", "gpuHip", value);
+        if(nameEquals(value, "sycl"))
+            return makeSelector("oneApi", "", "oneApi", value);
+
+        auto const fields = splitBackendSelector(value);
+        if(fields.size() > 3)
+            throw std::runtime_error(
+                "Invalid --backend selector '" + value + "': expected api[:deviceKind[:executor]]");
+        for(auto const& field : fields)
+            if(field.empty())
+                throw std::runtime_error("Invalid --backend selector '" + value + "': empty field");
+
+        BackendSelector selector;
+        selector.api = fields[0];
+        if(fields.size() > 1)
+            selector.deviceKind = fields[1];
+        if(fields.size() > 2)
+            selector.executor = fields[2];
+        selector.raw = value;
+        selector.autoSelect = false;
+        return selector;
     }
 
     std::size_t parseSize(std::string const& value, char const* option)
@@ -340,108 +421,62 @@ namespace
         std::cout << "Usage: miniBUDE --deck DIR [options]\n\n"
                   << "Commands:\n"
                   << "  -h --help              Print this message\n"
-                  << "  -l --list              List available devices\n\n"
+                  << "  -l --list              List compiled backends and their devices\n\n"
                   << "Options:\n"
                   << "     --deck DIR          miniBUDE input deck directory\n"
                   << "  -i --iter N            Measured kernel launches (default 8)\n"
                   << "  -n --poses N           Score only N poses, 0 means all deck poses (default 0)\n"
-                  << "  -d --device N          Device index from --list (default 0)\n"
+                  << "  -d --device N          Local device index within each selected backend (default 0)\n"
                   << "     --csv               Print results as CSV\n"
-                  << "     --backend NAME      Backend: auto,cpu,omp,cuda,hip,sycl (default auto)\n\n"
+                  << "     --backend SELECTOR  auto,cpu,omp,cuda,hip,sycl or\n"
+                  << "                         api[:deviceKind[:executor]] (default auto)\n\n"
+                  << "A partial selector runs every matching compiled backend in sequence.\n"
                   << "alpaka selects the SIMD width automatically; --ppwi and --wgsize are not supported.\n"
                   << "The auto backend uses cuda, hip, sycl, omp, cpu in that order.\n";
     }
 
-    template<alpaka::concepts::DeviceSpec T_DeviceSpec>
-    bool deviceAvailable(T_DeviceSpec const& spec)
+    std::optional<BackendSelector> resolveAutoSelector()
     {
-        return onHost::makeDeviceSelector(spec).getDeviceCount() > 0;
-    }
+        std::array<BackendSelector, 5> const priorities{
+            makeSelector("cuda", "nvidiaGpu", "gpuCuda"),
+            makeSelector("hip", "amdGpu", "gpuHip"),
+            makeSelector("oneApi", "", "oneApi"),
+            makeSelector("host", "cpu", "cpuOmpBlocks"),
+            makeSelector("host", "cpu", "cpuSerial")};
 
-#if ALPAKA_LANG_ONEAPI
-    // alpaka::deviceKind is a namespace of tag types, so a runtime entry stores
-    // the concrete tag in a variant. The flat index is shared across all kinds.
-    using SyclKind = std::variant<
-        alpaka::deviceKind::IntelGpu,
-        alpaka::deviceKind::NvidiaGpu,
-        alpaka::deviceKind::AmdGpu,
-        alpaka::deviceKind::Cpu>;
-
-    struct SyclEntry
-    {
-        SyclKind kind;
-        std::uint32_t local;
-    };
-
-    std::vector<SyclEntry> syclEntries()
-    {
-        std::vector<SyclEntry> entries;
-        auto append = [&entries](auto deviceKindTag)
+        for(auto const& candidate : priorities)
         {
-            auto selector = onHost::makeDeviceSelector(onHost::DeviceSpec{alpaka::api::oneApi, deviceKindTag});
-            auto const count = selector.getDeviceCount();
-            for(std::uint32_t i = 0; i < count; ++i)
-                entries.push_back(SyclEntry{deviceKindTag, i});
-        };
-#    if !defined(ALPAKA_DISABLE_OneApi_IntelGpu)
-        append(alpaka::deviceKind::intelGpu);
-#    endif
-#    if !defined(ALPAKA_DISABLE_OneApi_NvidiaGpu)
-        append(alpaka::deviceKind::nvidiaGpu);
-#    endif
-#    if !defined(ALPAKA_DISABLE_OneApi_AmdGpu)
-        append(alpaka::deviceKind::amdGpu);
-#    endif
-#    if !defined(ALPAKA_DISABLE_OneApi_Cpu)
-        append(alpaka::deviceKind::cpu);
-#    endif
-        return entries;
-    }
-
-    char const* syclKindName(alpaka::deviceKind::IntelGpu)
-    {
-        return "sycl-intel";
-    }
-
-    char const* syclKindName(alpaka::deviceKind::NvidiaGpu)
-    {
-        return "sycl-nvidia";
-    }
-
-    char const* syclKindName(alpaka::deviceKind::AmdGpu)
-    {
-        return "sycl-amd";
-    }
-
-    char const* syclKindName(alpaka::deviceKind::Cpu)
-    {
-        return "sycl-cpu";
-    }
-#endif
-
-    Backend resolveAutoBackend()
-    {
-#if ALPAKA_LANG_CUDA
-        if(deviceAvailable(onHost::DeviceSpec{alpaka::api::cuda, alpaka::deviceKind::nvidiaGpu}))
-            return Backend::Cuda;
-#endif
-#if ALPAKA_LANG_HIP
-        if(deviceAvailable(onHost::DeviceSpec{alpaka::api::hip, alpaka::deviceKind::amdGpu}))
-            return Backend::Hip;
-#endif
-#if ALPAKA_LANG_ONEAPI
-        if(!syclEntries().empty())
-            return Backend::Sycl;
-#endif
-#if ALPAKA_OMP
-        return Backend::Omp;
-#else
-        return Backend::Cpu;
-#endif
+            std::optional<std::string> found;
+            std::apply(
+                [&](auto const&... backend)
+                {
+                    auto check = [&](auto const& b)
+                    {
+                        if(found)
+                            return;
+                        if(!matchesBackend(candidate, b))
+                            return;
+                        auto deviceSelector = onHost::makeDeviceSelector(onHost::makeDeviceSpec(b));
+                        if(deviceSelector.getDeviceCount() > 0)
+                            found = backendLabel(b);
+                    };
+                    (check(backend), ...);
+                },
+                selectableBackends);
+            if(found)
+                return parseBackendSelector(*found);
+        }
+        return std::nullopt;
     }
 
     template<typename T_Device, typename T_Exec>
-    int runBenchmark(T_Device& device, T_Exec exec, Config const& config, Problem const& problem)
+    int runBenchmark(
+        T_Device& device,
+        T_Exec exec,
+        Config const& config,
+        Problem const& problem,
+        std::string const& backendLabel,
+        bool printCsvHeader)
     {
         auto queue = device.makeQueue();
 
@@ -558,14 +593,15 @@ namespace
 
         if(config.csv)
         {
-            std::cout << "backend,device,poses,iterations,context_ms,sum_ms,avg_ms,min_ms,max_ms,stddev_ms,"
-                         "interactions/s,gflops/s,gfinst/s,valid,max_diff_pct\n"
-                      << backendName(config.backend) << ',' << config.device << ',' << problem.nposes << ','
-                      << config.iterations << ',' << std::fixed << std::setprecision(6) << contextMs << ','
-                      << std::setprecision(6) << metrics.sumMs << ',' << metrics.avgMs << ',' << metrics.minMs << ','
-                      << metrics.maxMs << ',' << metrics.stdDevMs << ',' << metrics.gigaInteractions * 1e9 << ','
-                      << metrics.gflops << ',' << metrics.gfinsts << ',' << (metrics.valid ? "true" : "false") << ','
-                      << metrics.maxDiffPct << '\n';
+            if(printCsvHeader)
+                std::cout << "backend,device,poses,iterations,context_ms,sum_ms,avg_ms,min_ms,max_ms,stddev_ms,"
+                             "interactions/s,gflops/s,gfinst/s,valid,max_diff_pct\n";
+            std::cout << backendLabel << ',' << config.device << ',' << problem.nposes << ',' << config.iterations
+                      << ',' << std::fixed << std::setprecision(6) << contextMs << ',' << std::setprecision(6)
+                      << metrics.sumMs << ',' << metrics.avgMs << ',' << metrics.minMs << ',' << metrics.maxMs << ','
+                      << metrics.stdDevMs << ',' << metrics.gigaInteractions * 1e9 << ',' << metrics.gflops << ','
+                      << metrics.gfinsts << ',' << (metrics.valid ? "true" : "false") << ',' << metrics.maxDiffPct
+                      << '\n';
         }
         else
         {
@@ -574,7 +610,7 @@ namespace
             for(std::size_t i = 0; i < samples.size(); ++i)
                 rawIterations << (i == 0 ? "" : ",") << samples[i];
 
-            std::cout << std::fixed << std::setprecision(6) << "backend: " << backendName(config.backend) << '\n'
+            std::cout << std::fixed << std::setprecision(6) << "backend: " << backendLabel << '\n'
                       << "device: " << config.device << '\n'
                       << "poses: " << problem.nposes << '\n'
                       << "iterations: " << config.iterations << '\n'
@@ -598,151 +634,95 @@ namespace
         return metrics.valid ? 0 : 1;
     }
 
-    void printDeviceListEntry(char const* name, std::uint32_t index, std::string const& deviceName)
-    {
-        std::cout << "  " << name << " " << index << ": " << deviceName << '\n';
-    }
-
     void listDevices()
     {
-        std::cout << "devices:\n";
-        {
-            auto selector = onHost::makeDeviceSelector(onHost::DeviceSpec{alpaka::api::host, alpaka::deviceKind::cpu});
-            for(std::uint32_t i = 0; i < selector.getDeviceCount(); ++i)
-                printDeviceListEntry("cpu", i, selector.makeDevice(i).getName());
-        }
-#if ALPAKA_OMP
-        {
-            auto selector = onHost::makeDeviceSelector(onHost::DeviceSpec{alpaka::api::host, alpaka::deviceKind::cpu});
-            for(std::uint32_t i = 0; i < selector.getDeviceCount(); ++i)
-                printDeviceListEntry("omp", i, selector.makeDevice(i).getName());
-        }
-#endif
-#if ALPAKA_LANG_CUDA
-        {
-            auto selector
-                = onHost::makeDeviceSelector(onHost::DeviceSpec{alpaka::api::cuda, alpaka::deviceKind::nvidiaGpu});
-            for(std::uint32_t i = 0; i < selector.getDeviceCount(); ++i)
-                printDeviceListEntry("cuda", i, selector.makeDevice(i).getName());
-        }
-#endif
-#if ALPAKA_LANG_HIP
-        {
-            auto selector
-                = onHost::makeDeviceSelector(onHost::DeviceSpec{alpaka::api::hip, alpaka::deviceKind::amdGpu});
-            for(std::uint32_t i = 0; i < selector.getDeviceCount(); ++i)
-                printDeviceListEntry("hip", i, selector.makeDevice(i).getName());
-        }
-#endif
-#if ALPAKA_LANG_ONEAPI
-        {
-            auto const entries = syclEntries();
-            for(std::size_t i = 0; i < entries.size(); ++i)
+        std::cout << "backends:\n";
+        std::apply(
+            [](auto const&... backend)
             {
-                auto const& entry = entries[i];
-                auto printKind = [&](auto deviceKindTag)
+                auto printBackend = [](auto const& b)
                 {
-                    auto selector = onHost::makeDeviceSelector(onHost::DeviceSpec{alpaka::api::oneApi, deviceKindTag});
-                    printDeviceListEntry(
-                        syclKindName(deviceKindTag),
-                        static_cast<std::uint32_t>(i),
-                        selector.makeDevice(entry.local).getName());
+                    auto deviceSelector = onHost::makeDeviceSelector(onHost::makeDeviceSpec(b));
+                    auto const count = deviceSelector.getDeviceCount();
+                    auto const label = backendLabel(b);
+                    if(count == 0)
+                    {
+                        std::cout << "  " << label << " (no devices)\n";
+                        return;
+                    }
+                    for(std::uint32_t i = 0; i < count; ++i)
+                        std::cout << "  " << label << ' ' << i << ": " << deviceSelector.makeDevice(i).getName()
+                                  << '\n';
                 };
-                if(std::holds_alternative<alpaka::deviceKind::IntelGpu>(entry.kind))
-                    printKind(alpaka::deviceKind::IntelGpu{});
-                else if(std::holds_alternative<alpaka::deviceKind::NvidiaGpu>(entry.kind))
-                    printKind(alpaka::deviceKind::NvidiaGpu{});
-                else if(std::holds_alternative<alpaka::deviceKind::AmdGpu>(entry.kind))
-                    printKind(alpaka::deviceKind::AmdGpu{});
-                else
-                    printKind(alpaka::deviceKind::Cpu{});
-            }
-        }
-#endif
+                (printBackend(backend), ...);
+            },
+            selectableBackends);
     }
 
-    int runBackend(Backend backend, Config const& config, Problem const& problem)
+    int runSelection(BackendSelector selector, Config const& config, Problem const& problem)
     {
-        switch(backend)
+        if(selector.autoSelect)
         {
-        case Backend::Cpu:
-            {
-                auto selector
-                    = onHost::makeDeviceSelector(onHost::DeviceSpec{alpaka::api::host, alpaka::deviceKind::cpu});
-                if(config.device >= selector.getDeviceCount())
-                    throw std::runtime_error("CPU device index out of range");
-                auto device = selector.makeDevice(static_cast<std::uint32_t>(config.device));
-                return runBenchmark(device, alpaka::exec::cpuSerial, config, problem);
-            }
-        case Backend::Omp:
-#if ALPAKA_OMP
-            {
-                auto selector
-                    = onHost::makeDeviceSelector(onHost::DeviceSpec{alpaka::api::host, alpaka::deviceKind::cpu});
-                if(config.device >= selector.getDeviceCount())
-                    throw std::runtime_error("OpenMP device index out of range");
-                auto device = selector.makeDevice(static_cast<std::uint32_t>(config.device));
-                return runBenchmark(device, alpaka::exec::cpuOmpBlocks, config, problem);
-            }
-#else
-            throw std::runtime_error("The omp backend was not compiled in (ALPAKA_OMP is off)");
-#endif
-        case Backend::Cuda:
-#if ALPAKA_LANG_CUDA
-            {
-                auto selector
-                    = onHost::makeDeviceSelector(onHost::DeviceSpec{alpaka::api::cuda, alpaka::deviceKind::nvidiaGpu});
-                if(config.device >= selector.getDeviceCount())
-                    throw std::runtime_error("CUDA device index out of range");
-                auto device = selector.makeDevice(static_cast<std::uint32_t>(config.device));
-                return runBenchmark(device, alpaka::exec::gpuCuda, config, problem);
-            }
-#else
-            throw std::runtime_error("The cuda backend was not compiled in (ALPAKA_LANG_CUDA is off)");
-#endif
-        case Backend::Hip:
-#if ALPAKA_LANG_HIP
-            {
-                auto selector
-                    = onHost::makeDeviceSelector(onHost::DeviceSpec{alpaka::api::hip, alpaka::deviceKind::amdGpu});
-                if(config.device >= selector.getDeviceCount())
-                    throw std::runtime_error("HIP device index out of range");
-                auto device = selector.makeDevice(static_cast<std::uint32_t>(config.device));
-                return runBenchmark(device, alpaka::exec::gpuHip, config, problem);
-            }
-#else
-            throw std::runtime_error("The hip backend was not compiled in (ALPAKA_LANG_HIP is off)");
-#endif
-        case Backend::Sycl:
-#if ALPAKA_LANG_ONEAPI
-            {
-                auto const entries = syclEntries();
-                if(entries.empty())
-                    throw std::runtime_error("No SYCL device found");
-                if(config.device >= entries.size())
-                    throw std::runtime_error("SYCL device index out of range");
-                auto const& entry = entries[static_cast<std::size_t>(config.device)];
-                auto runKind = [&](auto deviceKindTag) -> int
-                {
-                    auto selector = onHost::makeDeviceSelector(onHost::DeviceSpec{alpaka::api::oneApi, deviceKindTag});
-                    auto device = selector.makeDevice(entry.local);
-                    return runBenchmark(device, alpaka::exec::oneApi, config, problem);
-                };
-                if(std::holds_alternative<alpaka::deviceKind::IntelGpu>(entry.kind))
-                    return runKind(alpaka::deviceKind::IntelGpu{});
-                if(std::holds_alternative<alpaka::deviceKind::NvidiaGpu>(entry.kind))
-                    return runKind(alpaka::deviceKind::NvidiaGpu{});
-                if(std::holds_alternative<alpaka::deviceKind::AmdGpu>(entry.kind))
-                    return runKind(alpaka::deviceKind::AmdGpu{});
-                return runKind(alpaka::deviceKind::Cpu{});
-            }
-#else
-            throw std::runtime_error("The sycl backend was not compiled in (ALPAKA_LANG_ONEAPI is off)");
-#endif
-        case Backend::Auto:
-            break;
+            auto resolved = resolveAutoSelector();
+            if(!resolved)
+                throw std::runtime_error("No backend with an available device was found");
+            selector = *resolved;
         }
-        throw std::runtime_error("Could not resolve backend");
+
+        std::size_t matched = 0;
+        int result = 0;
+        bool printCsvHeader = true;
+        std::vector<std::string> available;
+
+        std::apply(
+            [&](auto const&... backend)
+            {
+                auto runIfMatch = [&](auto const& b)
+                {
+                    available.push_back(backendLabel(b));
+                    if(!matchesBackend(selector, b))
+                        return;
+                    ++matched;
+                    auto deviceSelector = onHost::makeDeviceSelector(onHost::makeDeviceSpec(b));
+                    auto const count = deviceSelector.getDeviceCount();
+                    if(count == 0)
+                    {
+                        std::cerr << "miniBUDE: " << backendLabel(b) << " has no available device\n";
+                        result = std::max(result, 2);
+                        return;
+                    }
+                    if(config.device >= count)
+                    {
+                        std::cerr << "miniBUDE: " << backendLabel(b) << ": device index " << config.device
+                                  << " is out of range (" << count << " available)\n";
+                        result = std::max(result, 2);
+                        return;
+                    }
+                    auto device = deviceSelector.makeDevice(static_cast<std::uint32_t>(config.device));
+                    result = std::max(
+                        result,
+                        runBenchmark(
+                            device,
+                            alpaka::getExecutor(b),
+                            config,
+                            problem,
+                            backendLabel(b),
+                            printCsvHeader));
+                    printCsvHeader = false;
+                };
+                (runIfMatch(backend), ...);
+            },
+            selectableBackends);
+
+        if(matched == 0)
+        {
+            std::ostringstream message;
+            message << "No backend matches '" << selector.raw << "'. Available:";
+            for(auto const& label : available)
+                message << ' ' << label;
+            throw std::runtime_error(message.str());
+        }
+        return result;
     }
 
     Config parseArguments(int argc, char** argv)
@@ -803,10 +783,7 @@ namespace
             }
             else if(arg == "--backend")
             {
-                auto const parsed = parseBackend(value());
-                if(!parsed)
-                    throw std::runtime_error("Unknown backend value, expected auto,cpu,omp,cuda,hip,sycl");
-                config.backend = *parsed;
+                config.backend = parseBackendSelector(value());
             }
             else if(arg == "-p" || arg == "--ppwi" || arg == "-w" || arg == "--wgsize")
             {
@@ -844,13 +821,7 @@ try
     }
 
     Problem problem = loadProblem(config.deck, config.nposes);
-
-    Backend backend = config.backend;
-    if(backend == Backend::Auto)
-        backend = resolveAutoBackend();
-    config.backend = backend;
-
-    return runBackend(backend, config, problem);
+    return runSelection(config.backend, config, problem);
 }
 catch(std::exception const& error)
 {

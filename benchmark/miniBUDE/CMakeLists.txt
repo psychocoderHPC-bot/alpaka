@@ -22,3 +22,4 @@ target_link_libraries(miniBUDE PRIVATE alpaka::alpaka)
 alpaka_finalize(miniBUDE)
 
 add_test(NAME miniBUDE COMMAND miniBUDE --help)
+add_test(NAME miniBUDEList COMMAND miniBUDE --list)

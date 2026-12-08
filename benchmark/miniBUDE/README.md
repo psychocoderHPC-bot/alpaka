@@ -99,18 +99,25 @@ cmake -S . -B build -Dalpaka_BENCHMARKS=ON -DCMAKE_BUILD_TYPE=Release \
       -Dalpaka_DEP_ONEAPI=ON -Dalpaka_ONEAPI_IntelGpu=ON -Dalpaka_ONEAPI_Cpu=OFF
 ```
 
-`--list` shows only the kinds enabled at build time and prints one flat index
-across them; `-d N` indexes that flat enabled list. NVIDIA and AMD SYCL devices
-additionally require the corresponding oneAPI plugin at run time. When CUDA, HIP,
-and oneAPI are enabled in the same build, alpaka requires linking `alpaka::oneapi`
-explicitly; see the warning printed by alpaka's CMake.
+`--list` prints one line per compiled `api:deviceKind:executor` combination and
+device, and uses a local device index within each combination; `-d N` selects
+that local index. Every SYCL device kind uses the single `exec::oneApi` executor. Select a
+kind with `oneApi:intelGpu`, `oneApi:nvidiaGpu`, `oneApi:amdGpu`, or
+`oneApi:cpu`; `oneApi` or the legacy `sycl` alias runs every enabled kind in
+sequence. NVIDIA and AMD SYCL devices additionally require the corresponding
+oneAPI plugin at run time. When CUDA, HIP, and oneAPI are enabled in the same
+build, alpaka requires linking `alpaka::oneapi` explicitly; see the warning
+printed by alpaka's CMake.
 
 ## Run
 
 ```bash
 ./build/benchmark/miniBUDE/miniBUDE --deck /tmp/miniBUDE/data/bm1
 ./build/benchmark/miniBUDE/miniBUDE --deck /tmp/miniBUDE/data/bm1 -n 1024 -i 1 --backend cpu
-./build/benchmark/miniBUDE/miniBUDE --deck /tmp/miniBUDE/data/bm1 --backend omp --csv
+./build/benchmark/miniBUDE/miniBUDE --deck /tmp/miniBUDE/data/bm1 --backend host
+./build/benchmark/miniBUDE/miniBUDE --deck /tmp/miniBUDE/data/bm1 --backend host:cpu
+./build/benchmark/miniBUDE/miniBUDE --deck /tmp/miniBUDE/data/bm1 --backend host:cpu:cpuOmpBlocks --csv
+./build/benchmark/miniBUDE/miniBUDE --deck /tmp/miniBUDE/data/bm1 --backend oneApi:intelGpu
 ./build/benchmark/miniBUDE/miniBUDE --list
 ```
 
@@ -121,11 +128,11 @@ explicitly; see the warning printed by alpaka's CMake.
 | `--deck DIR` | Input deck directory | required |
 | `-i`, `--iter N` | Measured kernel launches | `8` |
 | `-n`, `--poses N` | Number of poses, `0` means all | `0` |
-| `-d`, `--device N` | Device index from `--list` | `0` |
+| `-d`, `--device N` | Local device index within each selected backend | `0` |
 | `--csv` | Print results as CSV | off |
-| `-l`, `--list` | List available devices | off |
+| `-l`, `--list` | List compiled backends and their devices | off |
 | `-h`, `--help` | Print help | off |
-| `--backend NAME` | `auto`, `cpu`, `omp`, `cuda`, `hip`, `sycl` | `auto` |
+| `--backend SELECTOR` | `auto`, `cpu`, `omp`, `cuda`, `hip`, `sycl`, or `api[:deviceKind[:executor]]` | `auto` |
 
 Both `--option value` and `--option=value` are accepted. Integer values are
 parsed with `std::from_chars`; signs, overflow, and trailing characters are
@@ -134,17 +141,46 @@ selects the SIMD width automatically, and passing either option exits with code 
 
 ## Backend selection
 
-| `--backend` | alpaka device | executor | compiled when |
-| --- | --- | --- | --- |
-| `cpu` | `api::host`, `deviceKind::cpu` | `exec::cpuSerial` | always |
-| `omp` | `api::host`, `deviceKind::cpu` | `exec::cpuOmpBlocks` | `ALPAKA_OMP` (`-Dalpaka_DEP_OMP=ON`) |
-| `cuda` | `api::cuda`, `deviceKind::nvidiaGpu` | `exec::gpuCuda` | `ALPAKA_LANG_CUDA` |
-| `hip` | `api::hip`, `deviceKind::amdGpu` | `exec::gpuHip` | `ALPAKA_LANG_HIP` |
-| `sycl` | `api::oneApi`, Intel/NVIDIA/AMD GPU or CPU | `exec::oneApi` | `ALPAKA_LANG_ONEAPI` |
+`--backend` accepts one of the legacy aliases or a full selector:
+
+| Selector | Meaning |
+| --- | --- |
+| `auto` | Pick the first available backend in the order CUDA, HIP, SYCL, OpenMP, serial. |
+| `cpu`, `omp` | `host:cpu:cpuSerial` and `host:cpu:cpuOmpBlocks`. |
+| `cuda`, `hip` | `cuda:nvidiaGpu:gpuCuda` and `hip:amdGpu:gpuHip`. |
+| `sycl` | Every enabled SYCL device kind with `exec::oneApi` (same as `oneApi`). |
+| `api` | Every compiled device kind and supported executor for that API. |
+| `api:deviceKind` | Every executor supported by that device kind. |
+| `api:deviceKind:executor` | Exactly that backend. |
+
+Canonical names are matched case-insensitively:
+
+- **api**: `host`, `cuda`, `hip`, `oneApi`
+- **deviceKind**: `cpu`, `nvidiaGpu`, `amdGpu`, `intelGpu`
+- **executor**: `cpuSerial`, `cpuOmpBlocks`, `cpuTbbBlocks`, `gpuCuda`, `gpuHip`, `oneApi`
+
+The `host:numaCpu` device kind is not enumerated by this benchmark.
+
+A partial selector runs every matching compiled backend sequentially and prints
+one result block or CSV row per backend. The process exits 0 only if every match
+passes; it exits 2 when the selector matches nothing or a selected device index
+is out of range.
+
+The `api::oneApi` API registers only the `exec::oneApi` executor for all four
+SYCL device kinds. The earlier `sycl` table row summarized those device kinds, not
+four executors. Use `oneApi:<kind>` to choose one kind:
+
+| Selector | alpaka device | executor |
+| --- | --- | --- |
+| `oneApi:intelGpu` | `api::oneApi`, `deviceKind::intelGpu` | `exec::oneApi` |
+| `oneApi:nvidiaGpu` | `api::oneApi`, `deviceKind::nvidiaGpu` | `exec::oneApi` |
+| `oneApi:amdGpu` | `api::oneApi`, `deviceKind::amdGpu` | `exec::oneApi` |
+| `oneApi:cpu` | `api::oneApi`, `deviceKind::cpu` | `exec::oneApi` |
 
 `auto` prefers `cuda`, `hip`, `sycl`, `omp`, then `cpu`. A single binary can
 enable the host API, one GPU language, and OpenMP; CUDA and HIP are mutually
-exclusive. Requesting a backend that was not compiled in produces a runtime error.
+exclusive. Requesting a backend that was not compiled in produces a runtime error
+that lists the compiled `api:deviceKind:executor` labels.
 
 ## Correctness
 
