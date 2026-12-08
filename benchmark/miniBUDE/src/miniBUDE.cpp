@@ -28,7 +28,6 @@
 #include <iomanip>
 #include <iostream>
 #include <numeric>
-#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -95,12 +94,9 @@ namespace
     // Backends are enumerated at compile time from the enabled device
     // specifications and executors. alpaka filters unsupported executor/device
     // pairs, so this list contains only combinations that can actually run.
-    constexpr auto selectableDeviceSpecs = alpaka::meta::filter(
-        [](auto spec) constexpr { return !(spec.getDeviceKind() == alpaka::deviceKind::numaCpu); },
-        onHost::enabledDeviceSpecs);
-
+    // host:numaCpu is included when hwloc is available.
     constexpr auto selectableBackends
-        = onHost::createBackendList(selectableDeviceSpecs, alpaka::exec::enabledExecutors);
+        = onHost::createBackendList(onHost::enabledDeviceSpecs, alpaka::exec::enabledExecutors);
 
     std::string toLower(std::string value)
     {
@@ -136,23 +132,12 @@ namespace
     bool matchesBackend(BackendSelector const& selector, auto const& backend)
     {
         if(selector.autoSelect)
-            return false;
+            return true;
         return (selector.api.empty() || nameEquals(selector.api, canonicalName(alpaka::getApi(backend))))
                && (selector.deviceKind.empty()
                    || nameEquals(selector.deviceKind, canonicalName(alpaka::getDeviceKind(backend))))
                && (selector.executor.empty()
                    || nameEquals(selector.executor, canonicalName(alpaka::getExecutor(backend))));
-    }
-
-    BackendSelector makeSelector(std::string api, std::string deviceKind, std::string executor, std::string raw = {})
-    {
-        BackendSelector selector;
-        selector.api = std::move(api);
-        selector.deviceKind = std::move(deviceKind);
-        selector.executor = std::move(executor);
-        selector.raw = std::move(raw);
-        selector.autoSelect = false;
-        return selector;
     }
 
     std::vector<std::string> splitBackendSelector(std::string const& value)
@@ -180,17 +165,6 @@ namespace
             selector.autoSelect = true;
             return selector;
         }
-        if(nameEquals(value, "cpu"))
-            return makeSelector("host", "cpu", "cpuSerial", value);
-        if(nameEquals(value, "omp"))
-            return makeSelector("host", "cpu", "cpuOmpBlocks", value);
-        if(nameEquals(value, "cuda"))
-            return makeSelector("cuda", "nvidiaGpu", "gpuCuda", value);
-        if(nameEquals(value, "hip"))
-            return makeSelector("hip", "amdGpu", "gpuHip", value);
-        if(nameEquals(value, "sycl"))
-            return makeSelector("oneApi", "", "oneApi", value);
-
         auto const fields = splitBackendSelector(value);
         if(fields.size() > 3)
             throw std::runtime_error(
@@ -428,45 +402,10 @@ namespace
                   << "  -n --poses N           Score only N poses, 0 means all deck poses (default 0)\n"
                   << "  -d --device N          Local device index within each selected backend (default 0)\n"
                   << "     --csv               Print results as CSV\n"
-                  << "     --backend SELECTOR  auto,cpu,omp,cuda,hip,sycl or\n"
-                  << "                         api[:deviceKind[:executor]] (default auto)\n\n"
+                  << "     --backend SELECTOR  auto or api[:deviceKind[:executor]] (default auto)\n\n"
                   << "A partial selector runs every matching compiled backend in sequence.\n"
-                  << "alpaka selects the SIMD width automatically; --ppwi and --wgsize are not supported.\n"
-                  << "The auto backend uses cuda, hip, sycl, omp, cpu in that order.\n";
-    }
-
-    std::optional<BackendSelector> resolveAutoSelector()
-    {
-        std::array<BackendSelector, 5> const priorities{
-            makeSelector("cuda", "nvidiaGpu", "gpuCuda"),
-            makeSelector("hip", "amdGpu", "gpuHip"),
-            makeSelector("oneApi", "", "oneApi"),
-            makeSelector("host", "cpu", "cpuOmpBlocks"),
-            makeSelector("host", "cpu", "cpuSerial")};
-
-        for(auto const& candidate : priorities)
-        {
-            std::optional<std::string> found;
-            std::apply(
-                [&](auto const&... backend)
-                {
-                    auto check = [&](auto const& b)
-                    {
-                        if(found)
-                            return;
-                        if(!matchesBackend(candidate, b))
-                            return;
-                        auto deviceSelector = onHost::makeDeviceSelector(onHost::makeDeviceSpec(b));
-                        if(deviceSelector.getDeviceCount() > 0)
-                            found = backendLabel(b);
-                    };
-                    (check(backend), ...);
-                },
-                selectableBackends);
-            if(found)
-                return parseBackendSelector(*found);
-        }
-        return std::nullopt;
+                  << "The auto backend runs every compiled backend with an available device.\n"
+                  << "alpaka selects the SIMD width automatically; --ppwi and --wgsize are not supported.\n";
     }
 
     template<typename T_Device, typename T_Exec>
@@ -661,14 +600,6 @@ namespace
 
     int runSelection(BackendSelector selector, Config const& config, Problem const& problem)
     {
-        if(selector.autoSelect)
-        {
-            auto resolved = resolveAutoSelector();
-            if(!resolved)
-                throw std::runtime_error("No backend with an available device was found");
-            selector = *resolved;
-        }
-
         std::size_t matched = 0;
         int result = 0;
         bool printCsvHeader = true;
@@ -682,9 +613,11 @@ namespace
                     available.push_back(backendLabel(b));
                     if(!matchesBackend(selector, b))
                         return;
-                    ++matched;
                     auto deviceSelector = onHost::makeDeviceSelector(onHost::makeDeviceSpec(b));
                     auto const count = deviceSelector.getDeviceCount();
+                    if(selector.autoSelect && count == 0)
+                        return;
+                    ++matched;
                     if(count == 0)
                     {
                         std::cerr << "miniBUDE: " << backendLabel(b) << " has no available device\n";
@@ -716,6 +649,8 @@ namespace
 
         if(matched == 0)
         {
+            if(selector.autoSelect)
+                throw std::runtime_error("No compiled backend has an available device");
             std::ostringstream message;
             message << "No backend matches '" << selector.raw << "'. Available:";
             for(auto const& label : available)
