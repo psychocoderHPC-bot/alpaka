@@ -161,9 +161,14 @@ Canonical names are matched case-insensitively:
 `host`, and `host:numaCpu`. NUMA CPU devices use the regular host executors.
 
 A partial selector runs every matching compiled backend sequentially and prints
-one result block or CSV row per backend. The process exits 0 only if every match
-passes; it exits 2 when the selector matches nothing or a selected device index
-is out of range.
+one result block or CSV row per backend. `auto` skips compiled backends without
+an available device; an explicit selector reports one as an error. The process
+exits 0 only if every run passes; it exits 2 when the selector matches nothing,
+an explicit selector has no available device, or a selected device index is out
+of range.
+
+`-d N` is applied to every matched backend, so `auto -d 1` fails on a backend
+that exposes only one device, such as `host:cpu`.
 
 The `api::oneApi` API registers only the `exec::oneApi` executor for all four
 SYCL device kinds. This is one executor across four device kinds, not four
