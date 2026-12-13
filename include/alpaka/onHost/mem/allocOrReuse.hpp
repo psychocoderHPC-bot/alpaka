@@ -184,7 +184,7 @@ namespace alpaka::onHost::internal
             std::same_as<decltype(owner), typename Result::SharedBufferType>,
             "allocOrReuse: the selected allocator must yield the ordinary shared-buffer type");
         if constexpr(Deferred)
-            return ReuseBufferFactory::own<Result>(original, std::move(owner), static_cast<void const*>(handle.get()));
+            return ReuseBufferFactory::ownDeferred<Result>(original, std::move(owner), handle);
         else
             return ReuseBufferFactory::own<Result>(original, std::move(owner));
     }

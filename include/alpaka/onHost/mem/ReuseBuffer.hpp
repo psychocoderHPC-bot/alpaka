@@ -16,6 +16,7 @@
 #include "alpaka/unused.hpp"
 
 #include <concepts>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
@@ -59,6 +60,11 @@ namespace alpaka::onHost
      * The buffer exposes an ordinary alpaka View to kernels. It hides the ownership state from device code: a kernel
      * argument is always a lightweight `BaseView`. The source is kept as a non-owning descriptor for explicit bound
      * transfers. The class is move-only; copying would duplicate the shared ownership of the optional owner.
+     *
+     * When a deferred factory allocated the storage, copyIn() and copyBack() must be called with the queue that
+     * owns the allocation. The buffer does not keep a completion proof, so it conservatively rejects a transfer on
+     * any other queue. The private storage may still be used on other queues once the allocation is known to be
+     * complete, for example by passing getView() to a kernel enqueued there.
      *
      * @tparam T_Api API of the target device the buffer is used on.
      * @tparam T_DeviceKind Device kind of the target device.
@@ -117,7 +123,10 @@ namespace alpaka::onHost
         BaseView getView() && = delete;
         BaseView getView() const&& = delete;
 
-        /** Enqueue the original contents into the private allocation, if one exists. */
+        /** Enqueue the original contents into the private allocation, if one exists.
+         *
+         * A deferred allocation requires @p queue to be the queue that owns it.
+         */
         template<alpaka::concepts::QueuePolicyList T_Policies>
         void copyIn(Queue<Device<T_Api, T_DeviceKind>, T_Policies> const& queue)
             requires(!std::same_as<std::remove_cvref_t<T_Access>, alpaka::access::Write>)
@@ -129,7 +138,10 @@ namespace alpaka::onHost
             }
         }
 
-        /** Enqueue the private allocation contents back into the original, if one exists. */
+        /** Enqueue the private allocation contents back into the original, if one exists.
+         *
+         * A deferred allocation requires @p queue to be the queue that owns it.
+         */
         template<alpaka::concepts::QueuePolicyList T_Policies>
         void copyBack(Queue<Device<T_Api, T_DeviceKind>, T_Policies> const& queue)
             requires(!std::same_as<std::remove_cvref_t<T_Access>, alpaka::access::Read>)
@@ -150,11 +162,23 @@ namespace alpaka::onHost
         {
         }
 
-        ReuseBuffer(OriginalView original, SharedBufferType&& owner, void const* deferredQueue)
+        ReuseBuffer(OriginalView original, SharedBufferType&& owner)
             : BaseView{T_Api{}, owner.data(), owner.getExtents(), owner.getPitches(), alpaka::Alignment<>{}}
             , m_original{original}
             , m_buffer{std::move(owner)}
-            , m_deferredQueue{deferredQueue}
+        {
+        }
+
+        ReuseBuffer(
+            OriginalView original,
+            SharedBufferType&& owner,
+            std::shared_ptr<void const> deferredQueue,
+            void const* deferredQueueId)
+            : BaseView{T_Api{}, owner.data(), owner.getExtents(), owner.getPitches(), alpaka::Alignment<>{}}
+            , m_original{original}
+            , m_buffer{std::move(owner)}
+            , m_deferredQueue{std::move(deferredQueue)}
+            , m_deferredQueueId{deferredQueueId}
         {
         }
 
@@ -162,15 +186,17 @@ namespace alpaka::onHost
         template<typename T_Queue>
         void assertDeferredQueue(T_Queue const& queue) const
         {
-            if(m_deferredQueue != nullptr && static_cast<void const*>(queue.get()) != m_deferredQueue)
+            if(m_deferredQueue && static_cast<void const*>(queue.get()) != m_deferredQueueId)
                 throw std::invalid_argument(
                     "alpaka::onHost::ReuseBuffer: copyIn/copyBack must use the queue of the deferred allocation");
         }
 
         OriginalView m_original;
         std::optional<SharedBufferType> m_buffer;
-        /** Identity of the queue that owns a deferred allocation, null for a synchronous or borrowed result. */
-        void const* m_deferredQueue = nullptr;
+        /** Owning copy of the queue that owns a deferred allocation, null for a synchronous or borrowed result. */
+        std::shared_ptr<void const> m_deferredQueue;
+        /** Identity of the owned queue implementation; stable because m_deferredQueue keeps it alive. */
+        void const* m_deferredQueueId = nullptr;
     };
 
 } // namespace alpaka::onHost
@@ -187,9 +213,19 @@ namespace alpaka::onHost::internal
         }
 
         template<typename T_Result, typename T_Original, typename T_Owner>
-        static T_Result own(T_Original const& original, T_Owner&& owner, void const* deferredQueue = nullptr)
+        static T_Result own(T_Original const& original, T_Owner&& owner)
         {
-            return T_Result{original, std::move(owner), deferredQueue};
+            return T_Result{original, std::move(owner)};
+        }
+
+        template<typename T_Result, typename T_Original, typename T_Owner, typename T_Queue>
+        static T_Result ownDeferred(T_Original const& original, T_Owner&& owner, T_Queue const& queue)
+        {
+            return T_Result{
+                original,
+                std::move(owner),
+                std::make_shared<T_Queue const>(queue),
+                static_cast<void const*>(queue.get())};
         }
     };
 } // namespace alpaka::onHost::internal
