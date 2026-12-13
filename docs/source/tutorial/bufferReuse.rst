@@ -29,15 +29,15 @@ When Reuse Happens
 ------------------
 
 Reuse is opportunistic.
-A call reuses storage only when the source is accessible on the target device and the requested allocation kind matches the existing allocation.
+A call reuses storage only when the requested allocation kind is ``alpaka::allocKind::automatic`` and the source is accessible on the target device.
 Otherwise the call allocates.
 The call does not fail when reuse is impossible.
 
-The allocation kind selects what the factory may reuse.
+The allocation kind selects how the factory obtains storage.
 The default, ``alpaka::allocKind::automatic``, reuses any storage that the target can access directly and otherwise calls ``alpaka::onHost::alloc()``.
 ``alpaka::allocKind::device``, ``mapped`` and ``unified`` request a specific placement.
-Each kind reuses only storage that already has that placement, and otherwise calls the matching allocation function.
-An explicit placement can force an allocation when the existing storage has a different placement.
+Each kind allocates fresh storage with the matching allocation function instead of reusing the source.
+An explicit placement therefore forces an allocation whenever the source holds data.
 
 Access Modes
 ------------
@@ -46,7 +46,7 @@ The access mode states how the kernel uses the buffer and limits what the caller
 ``alpaka::access::read`` gives the kernel a ``T const`` element type.
 Only ``copyIn()`` is available for a read buffer, and ``copyBack()`` is removed from the overload set.
 ``alpaka::access::write`` gives the kernel a mutable element type.
-Only ``copyBack()`` is available, and old values are discarded, so the kernel must define every element it returns.
+Only ``copyBack()`` is available, so the kernel must define every element it returns.
 ``alpaka::access::readWrite`` allows both transfers.
 The request carries the access mode; the container type does not set it.
 A mutable container passed with ``read`` still produces a read-only kernel view.
