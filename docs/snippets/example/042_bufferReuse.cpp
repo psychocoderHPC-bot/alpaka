@@ -12,6 +12,7 @@
 #include <concepts>
 #include <cstddef>
 #include <type_traits>
+#include <vector>
 
 using namespace alpaka;
 
@@ -24,7 +25,7 @@ struct DoubleKernel
     }
 };
 
-TEMPLATE_LIST_TEST_CASE("reuse a buffer for repeated work", "[docs]", docs::test::TestBackends)
+TEMPLATE_LIST_TEST_CASE("reuse a host vector for a device kernel", "[docs]", docs::test::TestBackends)
 {
     auto selector = onHost::makeDeviceSelector(TestType::makeDict());
     if(!selector.isAvailable())
@@ -32,51 +33,48 @@ TEMPLATE_LIST_TEST_CASE("reuse a buffer for repeated work", "[docs]", docs::test
 
     onHost::Device device = selector.makeDevice(0);
     onHost::Queue queue = device.makeQueue();
-    onHost::Device hostDevice = onHost::makeHostDevice();
 
     std::size_t const numElements = 16;
-    onHost::SharedBuffer hostBuffer = onHost::allocHost<float>(numElements);
-    for(auto& value : hostBuffer)
-        value = 1.0f;
 
     // BEGIN-TUTORIAL-reuseCall
-    // The host device can access the host buffer directly, so the factory
-    // reuses its storage instead of allocating a new buffer.
-    auto work = onHost::allocOrReuse(hostDevice, hostBuffer, access::readWrite);
-    CHECK(work.reusesOriginal());
-
-    // A second request for the same buffer also reuses the storage.
-    auto workAgain = onHost::allocOrReuse(hostDevice, hostBuffer, access::readWrite);
-    CHECK(workAgain.reusesOriginal());
+    // The vector already owns the input data on the host.
+    std::vector<float> values(numElements, 1.0f);
+    // No explicit allocation kind, so the call tries to reuse the vector storage.
+    auto result = onHost::allocOrReuse(device, values, access::readWrite);
     // END-TUTORIAL-reuseCall
 
     // BEGIN-TUTORIAL-copyInCopyBack
-    // On a compute device the host buffer is not directly accessible, so the
-    // same call allocates device storage. copyIn moves the values to the device.
-    auto result = onHost::allocOrReuse(device, hostBuffer, access::readWrite);
-    result.copyIn(queue);
-
     auto frameSpec = onHost::getFrameSpec(device, exec::anyExecutor, result.getExtents());
-    queue.enqueue(frameSpec, KernelBundle{DoubleKernel{}, result.getView()});
 
-    // copyBack moves the result back into the host buffer. When the device
-    // reused the host buffer, copyIn and copyBack do nothing.
-    result.copyBack(queue);
-    onHost::wait(queue);
+    if(result.reusesOriginal())
+    {
+        // The device addresses the vector storage, so the kernel writes into it directly.
+        queue.enqueue(frameSpec, KernelBundle{DoubleKernel{}, result.getView()});
+        onHost::wait(queue);
+    }
+    else
+    {
+        // The device cannot address the vector storage, so the factory allocated a copy.
+        result.copyIn(queue);
+        queue.enqueue(frameSpec, KernelBundle{DoubleKernel{}, result.getView()});
+        result.copyBack(queue);
+        onHost::wait(queue);
+    }
     // END-TUTORIAL-copyInCopyBack
 
-    for(auto const& value : hostBuffer)
+    // The vector holds the kernel output on both paths.
+    for(auto const& value : values)
         CHECK(value == 2.0f);
 
     // BEGIN-TUTORIAL-accessModes
     // read: the kernel sees const elements and only copyIn is available.
-    auto readOnly = onHost::allocOrReuse(device, hostBuffer, access::read);
+    auto readOnly = onHost::allocOrReuse(device, values, access::read);
     static_assert(std::same_as<typename decltype(readOnly)::value_type, float const>);
     static_assert(requires { readOnly.copyIn(queue); });
     static_assert(!requires { readOnly.copyBack(queue); });
 
     // write: the kernel sees mutable elements and only copyBack is available.
-    auto writable = onHost::allocOrReuse(device, hostBuffer, access::write);
+    auto writable = onHost::allocOrReuse(device, values, access::write);
     static_assert(std::same_as<typename decltype(writable)::value_type, float>);
     static_assert(!requires { writable.copyIn(queue); });
     static_assert(requires { writable.copyBack(queue); });
