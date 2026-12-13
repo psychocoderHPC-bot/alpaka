@@ -385,6 +385,10 @@ TEMPLATE_LIST_TEST_CASE("allocOrReuseDeferred rejects a foreign copy queue", "[m
     onHost::Device device = test::getDevice(deviceExec);
     auto queue = device.makeQueue(queueKind::blocking);
     auto foreignQueue = device.makeQueue(queueKind::blocking);
+    if(queue == foreignQueue)
+        SKIP(
+            "backend shares one queue implementation for two makeQueue calls; the foreign-queue rejection cannot be "
+            "exercised");
 
     std::vector<float> source(31u, 2.0f);
     auto buffer = onHost::allocOrReuseDeferred(queue, source, access::readWrite);
@@ -450,6 +454,11 @@ TEMPLATE_LIST_TEST_CASE(
 
     using OwnedQueue = decltype(device.makeQueue(queueKind::nonBlocking));
     std::optional<OwnedQueue> owningQueue{device.makeQueue(queueKind::nonBlocking)};
+    auto replacementQueue = device.makeQueue(queueKind::nonBlocking);
+    if(*owningQueue == replacementQueue)
+        SKIP(
+            "backend shares one queue implementation for two makeQueue calls; the replacement-queue path cannot be "
+            "exercised");
 
     std::vector<float> source(43u);
     std::iota(source.begin(), source.end(), 0.0f);
@@ -461,10 +470,11 @@ TEMPLATE_LIST_TEST_CASE(
             "the stale-queue path is not exercised");
     REQUIRE(!buffer.reusesOriginal());
 
-    // Drop the queue object while the buffer keeps the queue identity alive, then ask a fresh queue to copy back.
+    // Drop the queue object while the buffer keeps the queue identity alive, then ask the separate queue to copy back.
     owningQueue.reset();
 
-    auto replacementQueue = device.makeQueue(queueKind::nonBlocking);
+    // Best-effort: this compares raw implementation identities, so it can pass by luck when the freed
+    // implementation address is not recycled instead of proving that the queue stays pinned.
     try
     {
         buffer.copyBack(replacementQueue);

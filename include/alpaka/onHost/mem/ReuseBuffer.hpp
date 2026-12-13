@@ -66,6 +66,10 @@ namespace alpaka::onHost
      * any other queue. The private storage may still be used on other queues once the allocation is known to be
      * complete, for example by passing getView() to a kernel enqueued there.
      *
+     * The buffer keeps a private handle to the allocating queue and exposes no accessor for it. Once the caller
+     * destroys every handle to that queue, no later copyIn() or copyBack() can satisfy the identity check. Keep the
+     * allocating queue alive for as long as transfers on the deferred buffer are needed.
+     *
      * @tparam T_Api API of the target device the buffer is used on.
      * @tparam T_DeviceKind Device kind of the target device.
      * @tparam T_Access Selected access policy (access::Read, access::Write or access::ReadWrite).
@@ -176,9 +180,9 @@ namespace alpaka::onHost
             void const* deferredQueueId)
             : BaseView{T_Api{}, owner.data(), owner.getExtents(), owner.getPitches(), alpaka::Alignment<>{}}
             , m_original{original}
-            , m_buffer{std::move(owner)}
             , m_deferredQueue{std::move(deferredQueue)}
             , m_deferredQueueId{deferredQueueId}
+            , m_buffer{std::move(owner)}
         {
         }
 
@@ -192,11 +196,11 @@ namespace alpaka::onHost
         }
 
         OriginalView m_original;
-        std::optional<SharedBufferType> m_buffer;
         /** Owning copy of the queue that owns a deferred allocation, null for a synchronous or borrowed result. */
         std::shared_ptr<void const> m_deferredQueue;
         /** Identity of the owned queue implementation; stable because m_deferredQueue keeps it alive. */
         void const* m_deferredQueueId = nullptr;
+        std::optional<SharedBufferType> m_buffer;
     };
 
 } // namespace alpaka::onHost
