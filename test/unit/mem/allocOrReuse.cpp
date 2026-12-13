@@ -496,3 +496,56 @@ TEMPLATE_LIST_TEST_CASE("allocOrReuse forced allocation on backend", "[mem][allo
     for(size_t i = 0; i < source.size(); ++i)
         REQUIRE(hostResult[i] == source[i]);
 }
+
+TEMPLATE_LIST_TEST_CASE("allocOrReuse automatic reuse hit on backend", "[mem][allocOrReuse]", TestBackends)
+{
+    auto deviceExec = test::getDeviceExecutorOrSkipTest(TestType::makeDict());
+    onHost::Device device = test::getDevice(deviceExec);
+    concepts::Executor auto exec = test::getExecutor(deviceExec);
+    auto queue = device.makeQueue(queueKind::blocking);
+
+    constexpr std::size_t numElements = 16u;
+    Vec<std::size_t, 1u> const extents{numElements};
+
+    // A genuine device allocation is accessible on its own device, so the automatic kind must reuse it.
+    auto source = onHost::alloc<float>(device, extents);
+    onHost::fill(queue, source, 3.5f);
+    onHost::wait(queue);
+
+    // No allocation-kind argument selects allocKind::automatic; the result borrows the source on a hit.
+    auto buffer = onHost::allocOrReuse(device, source, access::readWrite);
+    REQUIRE(buffer.reusesOriginal());
+    REQUIRE(buffer.getView().data() == source.data());
+
+    // The reuse decision must leave the source bytes untouched.
+    auto hostResult = onHost::allocHostLike(source);
+    onHost::memcpy(queue, hostResult, source);
+    onHost::wait(queue);
+    for(std::size_t i = 0; i < numElements; ++i)
+        REQUIRE(hostResult[i] == 3.5f);
+
+    // Prove the reused storage is usable through a kernel on this backend.
+    auto frameSpec = onHost::getFrameSpec(device, exec, buffer.getView().getExtents());
+    auto view = buffer.getView();
+    queue.enqueue(frameSpec, KernelBundle{FillSevenKernel{}, view});
+    onHost::wait(queue);
+    onHost::memcpy(queue, hostResult, source);
+    onHost::wait(queue);
+    for(std::size_t i = 0; i < numElements; ++i)
+        REQUIRE(hostResult[i] == 7.0f);
+
+    // A const source requesting read access follows the same hit path.
+    auto constSourceOwner = onHost::alloc<float>(device, extents);
+    onHost::fill(queue, constSourceOwner, 1.5f);
+    onHost::wait(queue);
+    auto const& constSource = constSourceOwner;
+
+    auto readBuffer = onHost::allocOrReuse(device, constSource, access::read);
+    REQUIRE(readBuffer.reusesOriginal());
+    REQUIRE(readBuffer.getView().data() == constSource.data());
+
+    onHost::memcpy(queue, hostResult, constSource);
+    onHost::wait(queue);
+    for(std::size_t i = 0; i < numElements; ++i)
+        REQUIRE(hostResult[i] == 1.5f);
+}
