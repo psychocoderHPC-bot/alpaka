@@ -408,7 +408,9 @@ TEMPLATE_LIST_TEST_CASE(
 
     auto buffer = onHost::allocOrReuseDeferred(allocQueue, source, access::readWrite);
     if(buffer.reusesOriginal())
-        SKIP("allocOrReuseDeferred reused the source on this backend; no deferred allocation is exercised");
+        SKIP(
+            "skipped: the original memory was reused on this backend, so no deferred allocation was made; "
+            "there is nothing to order before a cross-queue transfer");
 
     // The allocation is complete after the allocating queue drains, so a second queue may use the storage.
     onHost::wait(allocQueue);
@@ -436,8 +438,8 @@ TEMPLATE_LIST_TEST_CASE("allocOrReuseDeferred miss survives destroy before wait"
         auto buffer = onHost::allocOrReuseDeferred(queue, source, access::readWrite);
         if(buffer.reusesOriginal())
             SKIP(
-                "allocOrReuseDeferred reused the source on this backend; no deferred allocation is destroyed, so "
-                "the destroy-before-wait path is not exercised");
+                "skipped: the original memory was reused on this backend, so no deferred allocation was made; "
+                "there is no allocation whose lifetime could end before wait()");
         REQUIRE(!buffer.reusesOriginal());
         // Every submission uses the allocating queue, so the destroy-before-wait order stays within the contract.
         auto frameSpec = onHost::getFrameSpec(device, exec::anyExecutor, buffer.getView().getExtents());
@@ -469,8 +471,8 @@ TEMPLATE_LIST_TEST_CASE(
     auto buffer = onHost::allocOrReuseDeferred(*allocQueue, source, access::readWrite);
     if(buffer.reusesOriginal())
         SKIP(
-            "allocOrReuseDeferred reused the source on this backend; there is no allocating queue to destroy, so "
-            "the transfer-from-a-new-queue path is not exercised");
+            "skipped: the original memory was reused on this backend, so no deferred allocation was made; "
+            "there is no allocating queue to destroy");
     REQUIRE(!buffer.reusesOriginal());
 
     // The allocation is complete after the allocating queue drains, so its queue object is no longer needed.
