@@ -150,12 +150,13 @@ namespace
     // A temporary ReuseBuffer must not be converted for kernel use: its owner would die when the enqueue
     // expression ends while an asynchronous kernel may still use the storage. This is the same conversion
     // KernelBundle performs, so a temporary KernelBundle argument is rejected for the same reason.
+    // Direct spellings of this member template are not portable: gcc rejects `typename ...::template Op<T>`
+    // and nvcc rejects every direct form. Routing through an alias compiles on gcc, clang and nvcc.
     template<class B>
-    concept CanMakeAccessible = requires(B&& buffer) {
-        // nvcc's EDG front end needs the dependent template-id disambiguated explicitly; the template-id
-        // names a member template of a non-dependent class, so both prefixes are permitted in C++20.
-        typename onHost::MakeAccessibleOnAcc::template Op<std::remove_cvref_t<B>>{}(static_cast<B&&>(buffer));
-    };
+    using AccessOp = onHost::MakeAccessibleOnAcc::Op<std::remove_cvref_t<B>>;
+
+    template<class B>
+    concept CanMakeAccessible = requires(B&& buffer) { AccessOp<B>{}(static_cast<B &&>(buffer)); };
 
     static_assert(!CanMakeAccessible<ReadBuffer>);
     static_assert(!CanMakeAccessible<ReadBuffer const>);
