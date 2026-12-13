@@ -152,7 +152,9 @@ namespace
     // KernelBundle performs, so a temporary KernelBundle argument is rejected for the same reason.
     template<class B>
     concept CanMakeAccessible = requires(B&& buffer) {
-        onHost::MakeAccessibleOnAcc::Op<std::remove_cvref_t<B>>{}(static_cast<B &&>(buffer));
+        // nvcc's EDG front end needs the dependent template-id disambiguated explicitly; the template-id
+        // names a member template of a non-dependent class, so both prefixes are permitted in C++20.
+        typename onHost::MakeAccessibleOnAcc::template Op<std::remove_cvref_t<B>>{}(static_cast<B&&>(buffer));
     };
 
     static_assert(!CanMakeAccessible<ReadBuffer>);
