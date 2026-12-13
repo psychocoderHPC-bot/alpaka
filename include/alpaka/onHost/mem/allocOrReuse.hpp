@@ -111,33 +111,28 @@ namespace alpaka::onHost::internal
 
     /** Decide whether the original region can be used directly on the target device.
      *
-     * Reuse requires the same API as the target, a non-null pointer and a positive accessibility answer. A throwing
-     * accessibility query (for example pointer-attribute probing of unregistered host memory) is treated as false.
+     * Reuse requires a non-null pointer, a contiguous innermost dimension and a positive accessibility answer. The
+     * device accessibility query is authoritative, so the source API does not have to match the device API: host
+     * memory is reusable on any device that can address it (for example a SYCL CPU device). A throwing accessibility
+     * query (for example pointer-attribute probing of unregistered host memory) is treated as false.
      */
     template<typename T_Device, typename T_Original>
     bool canReuseOnDevice(T_Device const& device, T_Original const& original)
     {
-        using OriginalApi = ALPAKA_TYPEOF(original.getApi());
-        using DeviceApi = ALPAKA_TYPEOF(device.getApi());
-        if constexpr(!std::same_as<OriginalApi, DeviceApi>)
+        if(original.data() == nullptr)
             return false;
-        else
+        // Redundant by construction: the view already enforces an innermost pitch of sizeof(value_type).
+        constexpr uint32_t dim = std::remove_cvref_t<T_Original>::dim();
+        using Element = std::remove_cvref_t<decltype(*original.data())>;
+        if(original.getPitches()[dim - 1u] != sizeof(Element))
+            return false;
+        try
         {
-            if(original.data() == nullptr)
-                return false;
-            // Redundant by construction: the view already enforces an innermost pitch of sizeof(value_type).
-            constexpr uint32_t dim = std::remove_cvref_t<T_Original>::dim();
-            using Element = std::remove_cvref_t<decltype(*original.data())>;
-            if(original.getPitches()[dim - 1u] != sizeof(Element))
-                return false;
-            try
-            {
-                return alpaka::onHost::isDataAccessible(device, original);
-            }
-            catch(...)
-            {
-                return false;
-            }
+            return alpaka::onHost::isDataAccessible(device, original);
+        }
+        catch(...)
+        {
+            return false;
         }
     }
 

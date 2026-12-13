@@ -398,7 +398,7 @@ TEMPLATE_LIST_TEST_CASE("allocOrReuseDeferred rejects a foreign copy queue", "[m
 
     if(buffer.reusesOriginal())
     {
-        // Host backend: the source is directly accessible, so no deferred allocation owns a queue.
+        // The device addresses the source storage, so no deferred allocation owns a queue.
         CHECK(buffer.getView().data() == source.data());
         // The transfers are no-ops on a borrowed buffer, so a foreign queue is harmless.
         CHECK_NOTHROW(buffer.copyIn(foreignQueue));
@@ -561,4 +561,49 @@ TEMPLATE_LIST_TEST_CASE("allocOrReuse automatic reuse hit on backend", "[mem][al
     onHost::wait(queue);
     for(std::size_t i = 0; i < numElements; ++i)
         REQUIRE(hostResult[i] == 1.5f);
+}
+
+TEMPLATE_LIST_TEST_CASE("allocOrReuse reuse follows device accessibility", "[mem][allocOrReuse]", TestBackends)
+{
+    auto deviceExec = test::getDeviceExecutorOrSkipTest(TestType::makeDict());
+    onHost::Device device = test::getDevice(deviceExec);
+    concepts::Executor auto exec = test::getExecutor(deviceExec);
+    auto queue = device.makeQueue(queueKind::blocking);
+
+    constexpr std::size_t numElements = 24u;
+    std::vector<float> source(numElements);
+    std::iota(source.begin(), source.end(), 0.0f);
+
+    // Do not hardcode a backend answer. The device's own accessibility verdict is the contract the factory must
+    // follow, so this locks both directions: reuse where the device can address the vector, a copy where it cannot.
+    bool const accessible = onHost::isDataAccessible(device, alpaka::makeView(source));
+    auto result = onHost::allocOrReuse(device, source, access::readWrite);
+
+    INFO(
+        "backend api=" << device.getApi().getName() << " device=" << device.getName() << " executor=" << exec.getName()
+                       << ": accessible=" << (accessible ? "true" : "false")
+                       << ", reusesOriginal=" << (result.reusesOriginal() ? "true" : "false"));
+    REQUIRE(result.reusesOriginal() == accessible);
+    if(accessible)
+        CHECK(result.getView().data() == source.data());
+    else
+        CHECK(result.getView().data() != source.data());
+
+    auto frameSpec = onHost::getFrameSpec(device, exec, result.getView().getExtents());
+    if(result.reusesOriginal())
+    {
+        // The result aliases the vector, so the kernel writes the source storage directly.
+        queue.enqueue(frameSpec, KernelBundle{FillSevenKernel{}, result.getView()});
+        onHost::wait(queue);
+    }
+    else
+    {
+        // The device cannot address the vector: copy in, run the kernel, copy back.
+        result.copyIn(queue);
+        queue.enqueue(frameSpec, KernelBundle{FillSevenKernel{}, result.getView()});
+        result.copyBack(queue);
+        onHost::wait(queue);
+    }
+    for(auto value : source)
+        REQUIRE(value == 7.0f);
 }
