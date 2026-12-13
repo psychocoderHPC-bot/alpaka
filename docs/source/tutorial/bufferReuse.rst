@@ -66,6 +66,7 @@ Request the input transfer before the first read.
 Request the output transfer before you read the result.
 With a non-blocking queue, call ``alpaka::onHost::wait(queue)`` before the host reads the original buffer.
 Each permitted call copies the whole bound region when the storage is separate.
+Pass ``result.getView()`` to algorithms such as ``alpaka::onHost::transform()``; the result is move-only and algorithms expect a data source.
 
   .. literalinclude:: ../../snippets/example/042_bufferReuse.cpp
     :language: cpp

@@ -125,8 +125,7 @@ namespace alpaka::onHost::internal
         {
             if(original.data() == nullptr)
                 return false;
-            // The view enforces an innermost pitch of sizeof(value_type) at construction; assert it here as the
-            // explicit representability requirement of the reuse predicate.
+            // Redundant by construction: the view already enforces an innermost pitch of sizeof(value_type).
             constexpr uint32_t dim = std::remove_cvref_t<T_Original>::dim();
             using Element = std::remove_cvref_t<decltype(*original.data())>;
             if(original.getPitches()[dim - 1u] != sizeof(Element))
@@ -184,7 +183,10 @@ namespace alpaka::onHost::internal
         static_assert(
             std::same_as<decltype(owner), typename Result::SharedBufferType>,
             "allocOrReuse: the selected allocator must yield the ordinary shared-buffer type");
-        return ReuseBufferFactory::own<Result>(original, std::move(owner));
+        if constexpr(Deferred)
+            return ReuseBufferFactory::own<Result>(original, std::move(owner), static_cast<void const*>(handle.get()));
+        else
+            return ReuseBufferFactory::own<Result>(original, std::move(owner));
     }
 } // namespace alpaka::onHost::internal
 

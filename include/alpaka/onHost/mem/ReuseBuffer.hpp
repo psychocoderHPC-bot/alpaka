@@ -17,6 +17,7 @@
 
 #include <concepts>
 #include <optional>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -69,6 +70,10 @@ namespace alpaka::onHost
         alpaka::concepts::DeviceKind T_DeviceKind,
         typename T_Access,
         typename T_Input>
+    requires(
+        std::same_as<std::remove_cvref_t<T_Access>, alpaka::access::Read>
+        || std::same_as<std::remove_cvref_t<T_Access>, alpaka::access::Write>
+        || std::same_as<std::remove_cvref_t<T_Access>, alpaka::access::ReadWrite>)
     struct ReuseBuffer
         : public alpaka::View<
               T_Api,
@@ -118,7 +123,10 @@ namespace alpaka::onHost
             requires(!std::same_as<std::remove_cvref_t<T_Access>, alpaka::access::Write>)
         {
             if(m_buffer)
+            {
+                assertDeferredQueue(queue);
                 alpaka::onHost::memcpy(queue, *m_buffer, m_original);
+            }
         }
 
         /** Enqueue the private allocation contents back into the original, if one exists. */
@@ -127,7 +135,10 @@ namespace alpaka::onHost
             requires(!std::same_as<std::remove_cvref_t<T_Access>, alpaka::access::Read>)
         {
             if(m_buffer)
+            {
+                assertDeferredQueue(queue);
                 alpaka::onHost::memcpy(queue, m_original, *m_buffer);
+            }
         }
 
     private:
@@ -139,15 +150,27 @@ namespace alpaka::onHost
         {
         }
 
-        ReuseBuffer(OriginalView original, SharedBufferType&& owner)
+        ReuseBuffer(OriginalView original, SharedBufferType&& owner, void const* deferredQueue)
             : BaseView{T_Api{}, owner.data(), owner.getExtents(), owner.getPitches(), alpaka::Alignment<>{}}
             , m_original{original}
             , m_buffer{std::move(owner)}
+            , m_deferredQueue{deferredQueue}
         {
+        }
+
+        /** Reject a copy on a queue other than the one that owns a deferred allocation. */
+        template<typename T_Queue>
+        void assertDeferredQueue(T_Queue const& queue) const
+        {
+            if(m_deferredQueue != nullptr && static_cast<void const*>(queue.get()) != m_deferredQueue)
+                throw std::invalid_argument(
+                    "alpaka::onHost::ReuseBuffer: copyIn/copyBack must use the queue of the deferred allocation");
         }
 
         OriginalView m_original;
         std::optional<SharedBufferType> m_buffer;
+        /** Identity of the queue that owns a deferred allocation, null for a synchronous or borrowed result. */
+        void const* m_deferredQueue = nullptr;
     };
 
 } // namespace alpaka::onHost
@@ -164,9 +187,9 @@ namespace alpaka::onHost::internal
         }
 
         template<typename T_Result, typename T_Original, typename T_Owner>
-        static T_Result own(T_Original const& original, T_Owner&& owner)
+        static T_Result own(T_Original const& original, T_Owner&& owner, void const* deferredQueue = nullptr)
         {
-            return T_Result{original, std::move(owner)};
+            return T_Result{original, std::move(owner), deferredQueue};
         }
     };
 } // namespace alpaka::onHost::internal
@@ -180,10 +203,22 @@ namespace alpaka::onHost
         typename T_Input>
     struct MakeAccessibleOnAcc::Op<ReuseBuffer<T_Api, T_DeviceKind, T_Access, T_Input>>
     {
-        auto operator()(auto&& any) const
+        using Buffer = ReuseBuffer<T_Api, T_DeviceKind, T_Access, T_Input>;
+
+        auto operator()(Buffer& any) const
         {
             return any.getView();
         }
+
+        auto operator()(Buffer const& any) const
+        {
+            return any.getView();
+        }
+
+        // A temporary must never reach a kernel: its owner dies when the enqueue expression ends while an
+        // asynchronous kernel may still use the storage.
+        auto operator()(Buffer&&) const = delete;
+        auto operator()(Buffer const&&) const = delete;
     };
 } // namespace alpaka::onHost
 

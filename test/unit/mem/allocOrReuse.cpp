@@ -79,6 +79,21 @@ namespace
     static_assert(concepts::KernelArg<ReadBuffer::BaseView>);
     static_assert(concepts::KernelArg<WriteBuffer::BaseView>);
 
+    // ----- contract with algorithms and access modes ---------------------------
+    // ReuseBuffer is move-only and is not a data source. Callers pass getView() to algorithms such as transform.
+    static_assert(!concepts::IDataSource<ReadBuffer>);
+    static_assert(!concepts::IDataSource<WriteBuffer>);
+    static_assert(!concepts::IDataSource<ReadWriteBuffer>);
+
+    template<typename T_Access>
+    concept AccessAccepted
+        = requires { typename onHost::ReuseBuffer<api::Host, deviceKind::Cpu, T_Access, FloatVector>; };
+
+    static_assert(AccessAccepted<access::Read>);
+    static_assert(AccessAccepted<access::Write>);
+    static_assert(AccessAccepted<access::ReadWrite>);
+    static_assert(!AccessAccepted<int>);
+
     // ----- policy acceptance through the public factory ------------------------
     static_assert(CanReuse<HostDevice, FloatVector, access::Read>);
     static_assert(CanReuse<HostDevice, FloatVector const, access::Read>);
@@ -121,6 +136,28 @@ namespace
                 out[i] = 7.0f;
         }
     };
+
+    struct DoubleSimd
+    {
+        constexpr auto operator()(concepts::Simd auto const& value) const
+        {
+            return value + value;
+        }
+    };
+
+    // A temporary ReuseBuffer must not be converted for kernel use: its owner would die when the enqueue
+    // expression ends while an asynchronous kernel may still use the storage. This is the same conversion
+    // KernelBundle performs, so a temporary KernelBundle argument is rejected for the same reason.
+    template<class B>
+    concept CanMakeAccessible = requires(B&& buffer) {
+        onHost::MakeAccessibleOnAcc::Op<std::remove_cvref_t<B>>{}(static_cast<B &&>(buffer));
+    };
+
+    static_assert(!CanMakeAccessible<ReadBuffer>);
+    static_assert(!CanMakeAccessible<ReadBuffer const>);
+    // The lvalue buffer remains convertible.
+    static_assert(CanMakeAccessible<ReadBuffer&>);
+    static_assert(CanMakeAccessible<ReadBuffer const&>);
 } // namespace
 
 using TestBackends = std::decay_t<decltype(onHost::allBackends(onHost::enabledDeviceSpecs, exec::enabledExecutors))>;
@@ -279,6 +316,28 @@ TEST_CASE("allocOrReuse kernel argument conversion", "[mem][allocOrReuse]")
         CHECK(value == 7.0f);
 }
 
+TEST_CASE("allocOrReuse view feeds transform", "[mem][allocOrReuse]")
+{
+    auto device = onHost::makeHostDevice();
+    auto queue = device.makeQueue(queueKind::blocking);
+
+    std::vector<float> input(41u);
+    std::iota(input.begin(), input.end(), 1.0f);
+    std::vector<float> output(input.size(), 0.0f);
+
+    auto in = onHost::allocOrReuse(device, input, access::read);
+    auto out = onHost::allocOrReuse(device, output, access::write);
+    REQUIRE(in.reusesOriginal());
+    REQUIRE(out.reusesOriginal());
+
+    // transform takes data sources, not the move-only buffer: pass the views.
+    onHost::transform(queue, exec::cpuSerial, out.getView(), DoubleSimd{}, in.getView());
+    onHost::wait(queue);
+
+    for(std::size_t i = 0; i < input.size(); ++i)
+        CHECK(output[i] == 2.0f * input[i]);
+}
+
 TEST_CASE("allocOrReuse empty source is borrowed", "[mem][allocOrReuse]")
 {
     auto device = onHost::makeHostDevice();
@@ -316,6 +375,67 @@ TEST_CASE("allocOrReuseDeferred reuses host storage", "[mem][allocOrReuse]")
     }
     onHost::wait(queue);
     CHECK(source == snapshot);
+}
+
+TEMPLATE_LIST_TEST_CASE("allocOrReuseDeferred rejects a foreign copy queue", "[mem][allocOrReuse]", TestBackends)
+{
+    auto deviceExec = test::getDeviceExecutorOrSkipTest(TestType::makeDict());
+    onHost::Device device = test::getDevice(deviceExec);
+    auto queue = device.makeQueue(queueKind::blocking);
+    auto foreignQueue = device.makeQueue(queueKind::blocking);
+
+    std::vector<float> source(31u, 2.0f);
+    auto buffer = onHost::allocOrReuseDeferred(queue, source, access::readWrite);
+
+    if(buffer.reusesOriginal())
+    {
+        // Host backend: the source is directly accessible, so no deferred allocation owns a queue.
+        CHECK(buffer.getView().data() == source.data());
+        // The transfers are no-ops on a borrowed buffer, so a foreign queue is harmless.
+        CHECK_NOTHROW(buffer.copyIn(foreignQueue));
+        CHECK_NOTHROW(buffer.copyBack(foreignQueue));
+        return;
+    }
+
+    // A deferred miss allocated storage through the queue; transfers must use that same queue.
+    CHECK_THROWS_AS(buffer.copyIn(foreignQueue), std::invalid_argument);
+    CHECK_THROWS_AS(buffer.copyBack(foreignQueue), std::invalid_argument);
+    CHECK_NOTHROW(buffer.copyIn(queue));
+    CHECK_NOTHROW(buffer.copyBack(queue));
+}
+
+TEMPLATE_LIST_TEST_CASE("allocOrReuseDeferred miss survives destroy before wait", "[mem][allocOrReuse]", TestBackends)
+{
+    auto deviceExec = test::getDeviceExecutorOrSkipTest(TestType::makeDict());
+    onHost::Device device = test::getDevice(deviceExec);
+    // Non-blocking so the result is destroyed while the transfers and the kernel are still in flight.
+    auto queue = device.makeQueue(queueKind::nonBlocking);
+
+    std::vector<float> source(53u);
+    std::iota(source.begin(), source.end(), 0.0f);
+    auto const original = source;
+
+    bool reused = false;
+    {
+        auto buffer = onHost::allocOrReuseDeferred(queue, source, access::readWrite);
+        reused = buffer.reusesOriginal();
+        auto frameSpec = onHost::getFrameSpec(device, exec::anyExecutor, buffer.getView().getExtents());
+        if(!reused)
+            buffer.copyIn(queue);
+        queue.enqueue(frameSpec, KernelBundle{FillSevenKernel{}, buffer});
+        if(!reused)
+            buffer.copyBack(queue);
+        // buffer is destroyed here, before wait() and before the queue finished.
+    }
+    onHost::wait(queue);
+
+    if(reused)
+    {
+        // Host backend: the kernel wrote directly through the aliased source storage.
+        CHECK(source != original);
+    }
+    for(auto value : source)
+        CHECK(value == 7.0f);
 }
 
 TEMPLATE_LIST_TEST_CASE("allocOrReuse forced allocation on backend", "[mem][allocOrReuse]", TestBackends)
