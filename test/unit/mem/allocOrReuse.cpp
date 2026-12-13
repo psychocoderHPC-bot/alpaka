@@ -96,6 +96,18 @@ namespace
     static_assert(AccessAccepted<access::ReadWrite>);
     static_assert(!AccessAccepted<int>);
 
+    // ----- cross-API reuse gate ------------------------------------------------
+    // Plain host memory may back reuse on CPU-like devices even when the device runs another API; every other
+    // cross-API pairing is rejected before the accessibility query runs. The deviceKind:: enum uses NvidiaGpu/AmdGpu.
+    static_assert(onHost::internal::apiAllowsReuse<api::Host, api::Host, deviceKind::Cpu>());
+    static_assert(onHost::internal::apiAllowsReuse<api::Host, api::OneApi, deviceKind::Cpu>());
+    static_assert(onHost::internal::apiAllowsReuse<api::Host, api::Host, deviceKind::NumaCpu>());
+    static_assert(onHost::internal::apiAllowsReuse<api::Host, api::OneApi, deviceKind::NumaCpu>());
+    static_assert(!onHost::internal::apiAllowsReuse<api::Host, api::Cuda, deviceKind::NvidiaGpu>());
+    static_assert(onHost::internal::apiAllowsReuse<api::Cuda, api::Cuda, deviceKind::NvidiaGpu>());
+    static_assert(!onHost::internal::apiAllowsReuse<api::Cuda, api::OneApi, deviceKind::IntelGpu>());
+    static_assert(!onHost::internal::apiAllowsReuse<api::Cuda, api::Hip, deviceKind::AmdGpu>());
+
     // ----- policy acceptance through the public factory ------------------------
     static_assert(CanReuse<HostDevice, FloatVector, access::Read>);
     static_assert(CanReuse<HostDevice, FloatVector const, access::Read>);

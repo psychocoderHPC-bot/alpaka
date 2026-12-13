@@ -109,16 +109,41 @@ namespace alpaka::onHost::internal
         return false;
     }
 
+    /** Whether the source API is allowed to back reuse on the target device.
+     *
+     * Reuse across two different APIs is limited to plain host memory on CPU-like devices. The accessibility query
+     * remains the final decision, but it cannot certify cross-runtime legality on its own: a foreign-runtime pointer
+     * (for example CUDA managed memory) can be reported accessible to the wrong device kind.
+     */
+    template<typename T_OriginalApi, typename T_DeviceApi, typename T_DeviceKind>
+    consteval bool apiAllowsReuse()
+    {
+        if constexpr(std::same_as<T_OriginalApi, T_DeviceApi>)
+            return true;
+        else
+            return std::same_as<T_OriginalApi, alpaka::api::Host>
+                   && (std::same_as<T_DeviceKind, alpaka::deviceKind::Cpu>
+                       || std::same_as<T_DeviceKind, alpaka::deviceKind::NumaCpu>);
+    }
+
     /** Decide whether the original region can be used directly on the target device.
      *
-     * Reuse requires a non-null pointer, a contiguous innermost dimension and a positive accessibility answer. The
-     * device accessibility query is authoritative, so the source API does not have to match the device API: host
-     * memory is reusable on any device that can address it (for example a SYCL CPU device). A throwing accessibility
-     * query (for example pointer-attribute probing of unregistered host memory) is treated as false.
+     * Reuse requires a compatible API pairing, a non-null pointer, a contiguous innermost dimension and a positive
+     * accessibility answer. The API condition exists even though device accessibility is the deciding question: a
+     * foreign-runtime pointer can be reported accessible to the wrong device kind. Within one API, and for host
+     * memory on CPU-like devices, the accessibility query has the final word (for example a SYCL CPU device). A
+     * throwing accessibility query (for example pointer-attribute probing of unregistered host memory) is treated as
+     * false.
      */
     template<typename T_Device, typename T_Original>
     bool canReuseOnDevice(T_Device const& device, T_Original const& original)
     {
+        using OriginalApi = ALPAKA_TYPEOF(std::remove_cvref_t<T_Original>::getApi());
+        using DeviceApi = ALPAKA_TYPEOF(device.getApi());
+        using DeviceKind = ALPAKA_TYPEOF(device.getDeviceKind());
+        if constexpr(!apiAllowsReuse<OriginalApi, DeviceApi, DeviceKind>())
+            return false;
+
         if(original.data() == nullptr)
             return false;
         // Redundant by construction: the view already enforces an innermost pitch of sizeof(value_type).
