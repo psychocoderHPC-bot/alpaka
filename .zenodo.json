@@ -18,6 +18,15 @@
       "orcid": "0000-0002-6515-5666"
     },
     {
+      "name": "Oliva, Gerard",
+      "affiliation": "Barcelona Supercomputing Center"
+    },
+    {
+      "name": "Costea, Ștefan",
+      "affiliation": "Faculty of Mechanical Engineering, University of Ljubljana",
+      "orcid": "0000-0003-0594-0555"
+    },
+    {
       "name": "Greco, Luca Venerando",
       "affiliation": "Max Planck Institute for Plasma Physics",
       "orcid": "0009-0004-3765-3811"
@@ -39,6 +48,11 @@
       "name": "Narwal, Tapish",
       "affiliation": "CASUS, Helmholtz-Zentrum Dresden-Rossendorf",
       "orcid": "0000-0002-5726-2330"
+    },
+    {
+      "name": "Taiola, Simone",
+      "affiliation": "Independent",
+      "orcid": "0009-0009-2640-121X"
     },
     {
       "name": "Yusufoglu, Mehmet",
