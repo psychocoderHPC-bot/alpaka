@@ -63,9 +63,10 @@ Request the input transfer before the first read.
 Request the output transfer before you read the result.
 With a non-blocking queue, call ``alpaka::onHost::wait(queue)`` before the host reads the vector.
 Each permitted call copies the whole bound region when the storage is separate.
-When a deferred allocation owns the storage, both calls must run on the queue that created the allocation, and the buffer rejects any other queue.
+Do not touch a deferred allocation's storage until the allocation has been processed in the queue that created it.
+Order later uses by waiting on that queue, by queue dependencies such as ``waitFor()``, or by using the same queue.
 The allocated storage itself may still be used on another queue once the allocation has completed.
-A deferred call accepts only the automatic kind and requires the same queue.
+A deferred call accepts only the automatic kind.
 Pass ``result.getView()`` to algorithms such as ``alpaka::onHost::transform()``; the result is move-only and algorithms expect a data source.
 
   .. literalinclude:: ../../snippets/example/042_bufferReuse.cpp

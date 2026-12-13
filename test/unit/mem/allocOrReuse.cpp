@@ -16,7 +16,6 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
-#include <string>
 #include <vector>
 
 using namespace alpaka;
@@ -394,40 +393,33 @@ TEST_CASE("allocOrReuseDeferred reuses host storage", "[mem][allocOrReuse]")
     CHECK(source == snapshot);
 }
 
-TEMPLATE_LIST_TEST_CASE("allocOrReuseDeferred rejects a foreign copy queue", "[mem][allocOrReuse]", TestBackends)
+TEMPLATE_LIST_TEST_CASE(
+    "allocOrReuseDeferred transfer from another queue after synchronization",
+    "[mem][allocOrReuse]",
+    TestBackends)
 {
     auto deviceExec = test::getDeviceExecutorOrSkipTest(TestType::makeDict());
     onHost::Device device = test::getDevice(deviceExec);
-    auto queue = device.makeQueue(queueKind::blocking);
-    auto foreignQueue = device.makeQueue(queueKind::blocking);
-    if(queue == foreignQueue)
-        SKIP(
-            "backend shares one queue implementation for two makeQueue calls; the foreign-queue rejection cannot be "
-            "exercised");
+    auto allocQueue = device.makeQueue(queueKind::blocking);
+    auto useQueue = device.makeQueue(queueKind::blocking);
 
-    std::vector<float> source(31u, 2.0f);
-    auto buffer = onHost::allocOrReuseDeferred(queue, source, access::readWrite);
+    std::vector<float> source(31u);
+    std::iota(source.begin(), source.end(), 0.0f);
 
+    auto buffer = onHost::allocOrReuseDeferred(allocQueue, source, access::readWrite);
     if(buffer.reusesOriginal())
-    {
-        // The device addresses the source storage, so no deferred allocation owns a queue.
-        CHECK(buffer.getView().data() == source.data());
-        // The transfers are no-ops on a borrowed buffer, so a foreign queue is harmless.
-        CHECK_NOTHROW(buffer.copyIn(foreignQueue));
-        CHECK_NOTHROW(buffer.copyBack(foreignQueue));
-        return;
-    }
+        SKIP("allocOrReuseDeferred reused the source on this backend; no deferred allocation is exercised");
 
-    // A copy of the allocating queue shares its identity and is accepted.
-    auto queueCopy = queue;
-    CHECK_NOTHROW(buffer.copyIn(queueCopy));
-    CHECK_NOTHROW(buffer.copyBack(queueCopy));
+    // The allocation is complete after the allocating queue drains, so a second queue may use the storage.
+    onHost::wait(allocQueue);
+    buffer.copyIn(useQueue);
+    auto frameSpec = onHost::getFrameSpec(device, exec::anyExecutor, buffer.getView().getExtents());
+    useQueue.enqueue(frameSpec, KernelBundle{FillSevenKernel{}, buffer});
+    buffer.copyBack(useQueue);
+    onHost::wait(useQueue);
 
-    // A deferred miss allocated storage through the queue; transfers must use that same queue.
-    CHECK_THROWS_AS(buffer.copyIn(foreignQueue), std::invalid_argument);
-    CHECK_THROWS_AS(buffer.copyBack(foreignQueue), std::invalid_argument);
-    CHECK_NOTHROW(buffer.copyIn(queue));
-    CHECK_NOTHROW(buffer.copyBack(queue));
+    for(auto value : source)
+        CHECK(value == 7.0f);
 }
 
 TEMPLATE_LIST_TEST_CASE("allocOrReuseDeferred miss survives destroy before wait", "[mem][allocOrReuse]", TestBackends)
@@ -447,6 +439,7 @@ TEMPLATE_LIST_TEST_CASE("allocOrReuseDeferred miss survives destroy before wait"
                 "allocOrReuseDeferred reused the source on this backend; no deferred allocation is destroyed, so "
                 "the destroy-before-wait path is not exercised");
         REQUIRE(!buffer.reusesOriginal());
+        // Every submission uses the allocating queue, so the destroy-before-wait order stays within the contract.
         auto frameSpec = onHost::getFrameSpec(device, exec::anyExecutor, buffer.getView().getExtents());
         buffer.copyIn(queue);
         queue.enqueue(frameSpec, KernelBundle{FillSevenKernel{}, buffer});
@@ -460,45 +453,39 @@ TEMPLATE_LIST_TEST_CASE("allocOrReuseDeferred miss survives destroy before wait"
 }
 
 TEMPLATE_LIST_TEST_CASE(
-    "allocOrReuseDeferred rejects a replacement queue after the owner is destroyed",
+    "allocOrReuseDeferred transfer after the allocating queue is destroyed",
     "[mem][allocOrReuse]",
     TestBackends)
 {
     auto deviceExec = test::getDeviceExecutorOrSkipTest(TestType::makeDict());
     onHost::Device device = test::getDevice(deviceExec);
 
-    using OwnedQueue = decltype(device.makeQueue(queueKind::nonBlocking));
-    std::optional<OwnedQueue> owningQueue{device.makeQueue(queueKind::nonBlocking)};
-    auto replacementQueue = device.makeQueue(queueKind::nonBlocking);
-    if(*owningQueue == replacementQueue)
-        SKIP(
-            "backend shares one queue implementation for two makeQueue calls; the replacement-queue path cannot be "
-            "exercised");
+    using OwnedQueue = decltype(device.makeQueue(queueKind::blocking));
+    std::optional<OwnedQueue> allocQueue{device.makeQueue(queueKind::blocking)};
 
     std::vector<float> source(43u);
     std::iota(source.begin(), source.end(), 0.0f);
 
-    auto buffer = onHost::allocOrReuseDeferred(*owningQueue, source, access::readWrite);
+    auto buffer = onHost::allocOrReuseDeferred(*allocQueue, source, access::readWrite);
     if(buffer.reusesOriginal())
         SKIP(
             "allocOrReuseDeferred reused the source on this backend; there is no allocating queue to destroy, so "
-            "the stale-queue path is not exercised");
+            "the transfer-from-a-new-queue path is not exercised");
     REQUIRE(!buffer.reusesOriginal());
 
-    // Drop the queue object while the buffer keeps the queue identity alive, then ask the separate queue to copy back.
-    owningQueue.reset();
+    // The allocation is complete after the allocating queue drains, so its queue object is no longer needed.
+    onHost::wait(*allocQueue);
+    allocQueue.reset();
 
-    // Best-effort: this compares raw implementation identities, so it can pass by luck when the freed
-    // implementation address is not recycled instead of proving that the queue stays pinned.
-    try
-    {
-        buffer.copyBack(replacementQueue);
-        FAIL("copyBack on a replacement queue must be rejected after the allocating queue is destroyed");
-    }
-    catch(std::invalid_argument const& error)
-    {
-        CHECK(std::string{error.what()}.find("queue") != std::string::npos);
-    }
+    auto useQueue = device.makeQueue(queueKind::blocking);
+    buffer.copyIn(useQueue);
+    auto frameSpec = onHost::getFrameSpec(device, exec::anyExecutor, buffer.getView().getExtents());
+    useQueue.enqueue(frameSpec, KernelBundle{FillSevenKernel{}, buffer});
+    buffer.copyBack(useQueue);
+    onHost::wait(useQueue);
+
+    for(auto value : source)
+        CHECK(value == 7.0f);
 }
 
 TEMPLATE_LIST_TEST_CASE("allocOrReuse forced allocation on backend", "[mem][allocOrReuse]", TestBackends)

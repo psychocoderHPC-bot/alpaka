@@ -203,10 +203,7 @@ namespace alpaka::onHost::internal
         static_assert(
             std::same_as<decltype(owner), typename Result::SharedBufferType>,
             "allocOrReuse: the selected allocator must yield the ordinary shared-buffer type");
-        if constexpr(Deferred)
-            return ReuseBufferFactory::ownDeferred<Result>(original, std::move(owner), handle);
-        else
-            return ReuseBufferFactory::own<Result>(original, std::move(owner));
+        return ReuseBufferFactory::own<Result>(original, std::move(owner));
     }
 } // namespace alpaka::onHost::internal
 
