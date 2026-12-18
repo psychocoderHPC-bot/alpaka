@@ -58,6 +58,7 @@ Individual chapters are based on the information of the chapters before.
    tutorial/device.rst
    tutorial/queue.rst
    tutorial/memoryAllocation.rst
+   tutorial/bufferReuse.rst
    tutorial/memoryOperations.rst
    tutorial/kernel.rst
 
