@@ -14,12 +14,17 @@
  *  - The tree is reduced bottom-up using the BLAKE3 specification tree shape: every subtree splits
  *    into its largest power-of-two left child and the remaining right child. Internal node jobs are
  *    grouped by height so each level is one parallel kernel launch.
+ *
+ * Scope: standard unkeyed BLAKE3 with the default 32-byte output only. Keyed hashing, derive_key,
+ * extended XOF output beyond 32 bytes (output_block_counter > 0), and seeking/subtree hashing are
+ * intentionally out of scope for this benchmark.
  */
 
 #pragma once
 
 #include <alpaka/alpaka.hpp>
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -46,21 +51,20 @@ namespace blake3_bench
     inline constexpr std::uint32_t BLAKE3_IV6 = 0x1F83D9ABu;
     inline constexpr std::uint32_t BLAKE3_IV7 = 0x5BE0CD19u;
 
-    /// BLAKE3 message permutation schedule, one row per round.
-    inline constexpr std::uint8_t BLAKE3_MSG_SCHEDULE[7][16] = {
-        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
-        {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
-        {3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
-        {10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
-        {12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
-        {9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
-        {11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13},
-    };
-
+    /// BLAKE3 message permutation schedule resolved at compile time per round/word.
     template<std::uint32_t R, std::uint32_t I>
-    ALPAKA_FN_INLINE constexpr std::uint32_t blake3MsgIndex()
+    ALPAKA_FN_INLINE ALPAKA_FN_HOST_ACC constexpr std::uint32_t blake3MsgIndex()
     {
-        return static_cast<std::uint32_t>(BLAKE3_MSG_SCHEDULE[R][I]);
+        constexpr std::uint8_t schedule[7][16] = {
+            {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+            {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
+            {3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
+            {10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
+            {12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
+            {9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
+            {11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13},
+        };
+        return static_cast<std::uint32_t>(schedule[R][I]);
     }
 
     template<std::uint32_t N, typename T_Simd>
@@ -220,31 +224,32 @@ namespace blake3_bench
 #undef BLAKE3_BENCH_ROUND
 #undef BLAKE3_BENCH_G
 
-    /// Byte-safe little-endian word load bounded by available bytes.
+    /// Strict-aliasing-safe little-endian word load bounded by available bytes.
     ALPAKA_FN_INLINE ALPAKA_FN_ACC std::uint32_t blake3LoadLeWord(
         std::uint8_t const* ptr,
         std::uint32_t available)
     {
-        if(available >= 4u)
-        {
-            if constexpr(std::endian::native == std::endian::little)
-            {
-                if((reinterpret_cast<std::uintptr_t>(ptr) & 3u) == 0u)
-                    return *reinterpret_cast<std::uint32_t const*>(ptr);
-            }
-            return static_cast<std::uint32_t>(ptr[0])
-                   | (static_cast<std::uint32_t>(ptr[1]) << 8u)
-                   | (static_cast<std::uint32_t>(ptr[2]) << 16u)
-                   | (static_cast<std::uint32_t>(ptr[3]) << 24u);
-        }
-        std::uint32_t value = 0u;
+        std::array<std::uint8_t, 4u> bytes{0u, 0u, 0u, 0u};
         if(available >= 1u)
-            value |= static_cast<std::uint32_t>(ptr[0]);
+            bytes[0] = ptr[0];
         if(available >= 2u)
-            value |= static_cast<std::uint32_t>(ptr[1]) << 8u;
+            bytes[1] = ptr[1];
         if(available >= 3u)
-            value |= static_cast<std::uint32_t>(ptr[2]) << 16u;
-        return value;
+            bytes[2] = ptr[2];
+        if(available >= 4u)
+            bytes[3] = ptr[3];
+
+        if constexpr(std::endian::native == std::endian::little)
+        {
+            return std::bit_cast<std::uint32_t>(bytes);
+        }
+        else
+        {
+            return static_cast<std::uint32_t>(bytes[0])
+                   | (static_cast<std::uint32_t>(bytes[1]) << 8u)
+                   | (static_cast<std::uint32_t>(bytes[2]) << 16u)
+                   | (static_cast<std::uint32_t>(bytes[3]) << 24u);
+        }
     }
 
     template<std::uint32_t W, typename T, std::size_t... Is>
@@ -391,7 +396,8 @@ namespace blake3_bench
 
             std::uint64_t laneByteBase[W];
             std::uint32_t laneChunkLen[W];
-            std::uint32_t laneCounter[W];
+            std::uint32_t laneCounterLow[W];
+            std::uint32_t laneCounterHigh[W];
             std::uint64_t laneOutOffset[W];
             std::uint32_t laneBlockCount[W];
             std::uint32_t laneLastLen[W];
@@ -411,10 +417,14 @@ namespace blake3_bench
                 else
                     chunkLen = 1024u;
 
+                // Host validation bounds chunksPerMsg <= 2^30, so the high counter word is
+                // currently zero; carry the full uint64 chunk counter low/high per BLAKE3 spec.
+                std::uint64_t const chunkCounter = static_cast<std::uint64_t>(chunkIdx);
                 std::uint32_t const blockCount = chunkLen == 0u ? 1u : ((chunkLen + 63u) / 64u);
                 laneByteBase[l] = inputByteOffset + static_cast<std::uint64_t>(job) * 1024ull;
                 laneChunkLen[l] = chunkLen;
-                laneCounter[l] = chunkIdx;
+                laneCounterLow[l] = static_cast<std::uint32_t>(chunkCounter);
+                laneCounterHigh[l] = static_cast<std::uint32_t>(chunkCounter >> 32u);
                 laneBlockCount[l] = blockCount;
                 laneLastLen[l] = chunkLen == 0u ? 0u : (chunkLen - (blockCount - 1u) * 64u);
                 if(rootChunk)
@@ -426,8 +436,8 @@ namespace blake3_bench
                           * 8ull;
             }
 
-            S const counterLow = blake3MakeSimd<W>(laneCounter);
-            S const zero = S::fill(0u);
+            S const counterLow = blake3MakeSimd<W>(laneCounterLow);
+            S const counterHigh = blake3MakeSimd<W>(laneCounterHigh);
             Blake3Cv<S> cv = blake3InitCv<S>();
 
             if(uniformChunkLen)
@@ -448,7 +458,7 @@ namespace blake3_bench
                         cv,
                         msg,
                         counterLow,
-                        zero,
+                        counterHigh,
                         S::fill(blockLen),
                         S::fill(flags));
                 }
@@ -478,7 +488,7 @@ namespace blake3_bench
                         cv,
                         msg,
                         counterLow,
-                        zero,
+                        counterHigh,
                         blake3MakeSimd<W>(blockLenArr),
                         blake3MakeSimd<W>(flagsArr));
                     auto const active = blockCountVec > b;
@@ -587,7 +597,8 @@ namespace blake3_bench
 
             std::uint64_t leftOffset[W];
             std::uint64_t rightOffset[W];
-            std::uint64_t outOffset[W];
+            std::uint64_t nodeOffset[W];
+            std::uint64_t hashOffset[W];
             std::uint32_t flagsArr[W];
 
             for(std::uint32_t l = 0u; l < W; ++l)
@@ -604,14 +615,15 @@ namespace blake3_bench
                     = static_cast<std::uint64_t>(msgIdx) * static_cast<std::uint64_t>(nodeCount);
                 leftOffset[l] = (msgBase + static_cast<std::uint64_t>(left)) * 8ull;
                 rightOffset[l] = (msgBase + static_cast<std::uint64_t>(right)) * 8ull;
+                nodeOffset[l] = (msgBase + static_cast<std::uint64_t>(out)) * 8ull;
                 if(isRoot != 0u)
                 {
-                    outOffset[l] = static_cast<std::uint64_t>(msgIdx) * 8ull;
+                    hashOffset[l] = static_cast<std::uint64_t>(msgIdx) * 8ull;
                     flagsArr[l] = BLAKE3_PARENT | BLAKE3_ROOT;
                 }
                 else
                 {
-                    outOffset[l] = (msgBase + static_cast<std::uint64_t>(out)) * 8ull;
+                    hashOffset[l] = 0ull;
                     flagsArr[l] = BLAKE3_PARENT;
                 }
             }
@@ -630,16 +642,27 @@ namespace blake3_bench
             std::uint32_t* nodeOutData = nodeOut;
             for(std::uint32_t l = 0u; l < W; ++l)
             {
-                std::uint32_t* dst
-                    = (flagsArr[l] & BLAKE3_ROOT) ? (hashOutData + outOffset[l]) : (nodeOutData + outOffset[l]);
-                dst[0] = result.c0[l];
-                dst[1] = result.c1[l];
-                dst[2] = result.c2[l];
-                dst[3] = result.c3[l];
-                dst[4] = result.c4[l];
-                dst[5] = result.c5[l];
-                dst[6] = result.c6[l];
-                dst[7] = result.c7[l];
+                std::uint32_t* nodeDst = nodeOutData + nodeOffset[l];
+                nodeDst[0] = result.c0[l];
+                nodeDst[1] = result.c1[l];
+                nodeDst[2] = result.c2[l];
+                nodeDst[3] = result.c3[l];
+                nodeDst[4] = result.c4[l];
+                nodeDst[5] = result.c5[l];
+                nodeDst[6] = result.c6[l];
+                nodeDst[7] = result.c7[l];
+                if((flagsArr[l] & BLAKE3_ROOT) != 0u)
+                {
+                    std::uint32_t* hashDst = hashOutData + hashOffset[l];
+                    hashDst[0] = result.c0[l];
+                    hashDst[1] = result.c1[l];
+                    hashDst[2] = result.c2[l];
+                    hashDst[3] = result.c3[l];
+                    hashDst[4] = result.c4[l];
+                    hashDst[5] = result.c5[l];
+                    hashDst[6] = result.c6[l];
+                    hashDst[7] = result.c7[l];
+                }
             }
         }
     };

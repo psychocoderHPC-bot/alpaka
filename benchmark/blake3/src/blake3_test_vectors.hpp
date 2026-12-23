@@ -2,7 +2,10 @@
 
 // Subset of the official BLAKE3 test vectors (BLAKE3-team/BLAKE3 test_vectors/test_vectors.json).
 // Input bytes are the repeating pattern i % 251. Only the leading 32 bytes (64 hex chars) of the
-// extended hash output are stored here.
+// extended hash output are stored here. The leading entries up to 102400 bytes are taken directly
+// from the official test_vectors.json; the 1048576 and 1048577 byte entries were computed with the
+// official blake3 Python package 1.0.12 (blake3.blake3(data).hexdigest()) on the same i % 251 pattern,
+// whose digests match test_vectors.json for all overlapping lengths.
 
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +35,8 @@ namespace blake3_bench
     {16384u, "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4"},
     {31744u, "62b6960e1a44bcc1eb1a611a8d6235b6b4b78f32e7abc4fb4c6cdcce94895c47"},
     {102400u, "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085"},
+    {1048576u, "74cb441fd087764ca9c3694da742ebe30cbeb3060a17009ca81825c7a8d10343"},
+    {1048577u, "2f053cd7472cf0cd2f9adaf45c1180255b91b9a865404a63671a0ee5f792ed33"},
     };
 
     inline constexpr std::size_t numTestVectors = sizeof(testVectors) / sizeof(testVectors[0]);
