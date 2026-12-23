@@ -280,7 +280,11 @@ namespace
         using namespace alpaka;
         using ApiType = ALPAKA_TYPEOF(dev.getApi());
         using KindType = ALPAKA_TYPEOF(dev.getDeviceKind());
-        std::uint32_t const eps = getNumElemPerThread<std::uint32_t>(ApiType{}, KindType{});
+        // The forced-scalar path calls SimdAlgo::concurrent<4u>, which selects width 1 and one
+        // pack per call, so each grid worker processes one job per loop iteration.
+        std::uint32_t const eps = cfg.forceScalar
+                                      ? 1u
+                                      : getNumElemPerThread<std::uint32_t>(ApiType{}, KindType{});
         auto const props = dev.getDeviceProperties();
         // SimdAlgo distributes only complete SIMD packs over the worker group; more workers than
         // floor(jobs / elementsPerThread) would drop the whole kernel into the scalar remainder path.
@@ -349,10 +353,9 @@ namespace
             std::uint32_t blocks;
             if(cfg.blocksOverride)
             {
+                // Explicit tuning override is authoritative; values above the packed-worker
+                // limit intentionally let SimdAlgo use its scalar remainder path.
                 blocks = cfg.blocksOverride;
-                // keep grid threads <= maxPackedThreads so SIMD acceleration is preserved
-                std::uint32_t const maxBlocks = std::max<std::uint32_t>(1u, maxPackedThreads / threads);
-                blocks = std::min(blocks, maxBlocks);
             }
             else
             {
