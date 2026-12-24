@@ -121,14 +121,14 @@ namespace alpaka
      * The input and target scalar types must be trivially copyable and have the same size. For
      * `alpaka::Simd` a specialization is provided to change the element type and width while
      * preserving the total number of bits (for example `Simd<uint32_t, W>` to
-     * `Simd<uint8_t, 4 * W>`). The Simd specialization operates on the storage representation,
-     * not on the Simd wrapper: a wrapper with user-provided copy semantics is supported as long as
-     * its storage is standard-layout/trivially copyable (or exposes an accessible trivially
-     * copyable array base) with exact size and no extra members/padding. The cast never
-     * bit_casts or memcpys a non-trivially-copyable wrapper; it constructs the target storage and
-     * Simd through their normal constructors. The cast preserves the native object
-     * representation/lane order; code that relies on a particular byte order must guard
-     * endianness itself.
+     * `Simd<uint8_t, 4 * W>`). The Simd specialization delegates to the storage policy and never
+     * bit_casts the Simd wrapper: a wrapper with user-provided copy semantics (or non-standard
+     * layout) is supported when its storage exposes a trivially-copyable representation with exact
+     * size and no extra members/padding (a standard-layout self storage, a public/accessible
+     * std::array base, EmuSimd's array base, or StdSimd's native storage/lane fallback). The cast
+     * constructs the target storage and Simd through their normal constructors. The cast preserves
+     * the native object representation/lane order; code that relies on a particular byte order must
+     * guard endianness itself.
      *
      * @code
      * uint32_t bits = alpaka::bitCast<uint32_t>(1.0f);

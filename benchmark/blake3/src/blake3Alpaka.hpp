@@ -203,11 +203,13 @@ namespace blake3_bench
         // Little-endian is a hard precondition for the byte-shuffle algorithm, including FORCE.
         if constexpr(blake3LittleEndian)
         {
+            using ByteSimd = alpaka::Simd<std::uint8_t, 4u * T_Simd::width()>;
             if constexpr(
-                (BLAKE3_FORCE_BITCAST_ROTATE != 0)
-                || (std::is_same_v<ALPAKA_TYPEOF(alpaka::thisApi()), alpaka::api::Host>
-                    && std::is_trivially_copyable_v<T_Simd>
-                    && std::is_trivially_copyable_v<typename T_Simd::Storage>))
+                alpaka::isBitCastable_v<ByteSimd, T_Simd>
+                && ((BLAKE3_FORCE_BITCAST_ROTATE != 0)
+                    || (std::is_same_v<ALPAKA_TYPEOF(alpaka::thisApi()), alpaka::api::Host>
+                        && std::is_trivially_copyable_v<T_Simd>
+                        && std::is_trivially_copyable_v<typename T_Simd::Storage>)))
                 return blake3RotrBitCast<N>(x);
             else
                 return blake3RotrShift<N>(x);
@@ -224,18 +226,24 @@ namespace blake3_bench
     template<typename T_Simd>
     ALPAKA_FN_HOST bool blake3RotrParityCheckHost()
     {
-        T_Simd x;
-        for(std::uint32_t i = 0u; i < T_Simd::width(); ++i)
-            x[i] = static_cast<std::uint32_t>(
-                (0x9E3779B9u * (i + 1u)) ^ (0xA5A5A5A5u >> (i & 7u)));
-        auto const b8 = blake3RotrBitCast<8u>(x);
-        auto const s8 = blake3RotrShift<8u>(x);
-        auto const b16 = blake3RotrBitCast<16u>(x);
-        auto const s16 = blake3RotrShift<16u>(x);
-        bool ok = true;
-        for(std::uint32_t i = 0u; i < T_Simd::width(); ++i)
-            ok = ok && (b8[i] == s8[i]) && (b16[i] == s16[i]);
-        return ok;
+        using ByteSimd = alpaka::Simd<std::uint8_t, 4u * T_Simd::width()>;
+        if constexpr(!alpaka::isBitCastable_v<ByteSimd, T_Simd>)
+            return true;
+        else
+        {
+            T_Simd x;
+            for(std::uint32_t i = 0u; i < T_Simd::width(); ++i)
+                x[i] = static_cast<std::uint32_t>(
+                    (0x9E3779B9u * (i + 1u)) ^ (0xA5A5A5A5u >> (i & 7u)));
+            auto const b8 = blake3RotrBitCast<8u>(x);
+            auto const s8 = blake3RotrShift<8u>(x);
+            auto const b16 = blake3RotrBitCast<16u>(x);
+            auto const s16 = blake3RotrShift<16u>(x);
+            bool ok = true;
+            for(std::uint32_t i = 0u; i < T_Simd::width(); ++i)
+                ok = ok && (b8[i] == s8[i]) && (b16[i] == s16[i]);
+            return ok;
+        }
     }
 
     /// Chaining value / 32-byte hash output, one SIMD vector per word.

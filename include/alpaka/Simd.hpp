@@ -692,12 +692,15 @@ namespace alpaka
          *
          * The bit-cast operates on a trivially-copyable storage representation, not on the Simd wrapper.
          * A wrapper may therefore have a user-provided copy constructor (and be non-trivially copyable)
-         * as long as its storage either is itself standard-layout/trivially-copyable, exposes a public
-         * std::array base at offset zero and can be constructed from that array, or is EmuSimd-derived
-         * with access to EmuSimd's protected std::array base. The representation has no extra bytes:
-         * sizeof(Rep) == sizeof(Storage) == T_Width * sizeof(T_ValueType). StdSimd delegates to its
-         * native std::simd value when that is trivially copyable/standard-layout with matching size, and
-         * keeps a lane-array fallback for scalar-ABI std::simd builds where the native type is non-trivial.
+         * as long as its storage either is itself standard-layout/trivially-copyable, publicly derives
+         * from std::array at offset zero and can be constructed from that array, or publicly derives from
+         * EmuSimd with access to EmuSimd's protected std::array base. Base access requires a real
+         * accessible base class (std::is_base_of + pointer convertibility), never a conversion operator.
+         * The representation has no extra bytes: sizeof(Rep) == sizeof(Storage) == T_Width * sizeof(T_ValueType).
+         * StdSimd delegates to its native std::simd value when that is trivially copyable/standard-layout
+         * with matching size; scalar-ABI std::simd builds use a lane-array fallback that only needs size,
+         * lane access and construction (the wrapper itself need not be standard-layout). The Simd wrapper
+         * is also not required to be standard-layout.
          */
         template<typename T_Storage, typename T_ValueType, uint32_t T_Width>
         struct SimdStorageBitCast
@@ -706,13 +709,14 @@ namespace alpaka
             using EmuSimdType = EmuSimd<T_ValueType, T_Width>;
 
             static constexpr bool isPublicArrayStorage
-                = std::is_convertible_v<T_Storage const&, ArrayType const&>
+                = std::is_base_of_v<ArrayType, T_Storage>
+                  && std::is_convertible_v<T_Storage const*, ArrayType const*>
                   && std::is_constructible_v<T_Storage, ArrayType const&>
                   && std::is_standard_layout_v<T_Storage>
                   && (sizeof(T_Storage) == sizeof(ArrayType));
             static constexpr bool isEmuSimdDerivedStorage
                 = std::is_base_of_v<EmuSimdType, T_Storage>
-                  && std::is_convertible_v<T_Storage const&, EmuSimdType const&>
+                  && std::is_convertible_v<T_Storage const*, EmuSimdType const*>
                   && std::is_constructible_v<T_Storage, ArrayType const&>
                   && std::is_standard_layout_v<T_Storage>
                   && (sizeof(T_Storage) == sizeof(ArrayType));
@@ -757,13 +761,11 @@ namespace alpaka
 
             static constexpr bool nativeValid
                 = std::is_trivially_copyable_v<BaseType>
-                  && std::is_standard_layout_v<Storage>
                   && std::is_standard_layout_v<BaseType>
                   && (sizeof(Storage) == sizeof(BaseType))
                   && (sizeof(Storage) == T_Width * sizeof(T_ValueType));
             static constexpr bool laneFallback
-                = std::is_standard_layout_v<Storage>
-                  && (sizeof(Storage) == sizeof(LaneArray))
+                = (sizeof(Storage) == sizeof(LaneArray))
                   && (sizeof(Storage) == T_Width * sizeof(T_ValueType))
                   && std::is_trivially_copyable_v<LaneArray>
                   && std::is_standard_layout_v<LaneArray>;
@@ -861,8 +863,6 @@ namespace alpaka
                   && (T_Source::width() * sizeof(typename T_Source::value_type) == sizeof(T_Source))
                   && (sizeof(typename T_To::Storage) == sizeof(T_To))
                   && (sizeof(typename T_Source::Storage) == sizeof(T_Source))
-                  && std::is_standard_layout_v<T_To>
-                  && std::is_standard_layout_v<T_Source>
                   && std::is_trivially_copyable_v<typename T_To::value_type>
                   && std::is_trivially_copyable_v<typename T_Source::value_type>
                   && IsBitCastable<typename T_To::Storage, typename T_Source::Storage>::value>
