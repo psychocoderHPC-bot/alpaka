@@ -663,7 +663,7 @@ namespace alpaka
             }
         };
 
-        template<typename T_To, typename T_Source, bool T_IsSimd = isSimd_v<T_To>>
+        template<typename T_To, typename T_Source, bool T_BothSimd = isSimd_v<T_To> && isSimd_v<T_Source>>
         struct IsSimdBitsCompatible : std::false_type
         {
         };
@@ -672,6 +672,8 @@ namespace alpaka
         struct IsSimdBitsCompatible<T_To, T_Source, true>
             : std::bool_constant<
                   (sizeof(T_To) == sizeof(T_Source))
+                  && (T_To::width() * sizeof(typename T_To::value_type) == sizeof(T_To))
+                  && (T_Source::width() * sizeof(typename T_Source::value_type) == sizeof(T_Source))
                   && std::is_trivially_copyable_v<typename T_To::value_type>
                   && std::is_trivially_copyable_v<typename T_Source::value_type>>
         {
@@ -689,12 +691,18 @@ namespace alpaka
             using Source = alpaka::Simd<T_Type, T_width, T_Storage>;
 
             ALPAKA_FN_HOST_ACC constexpr auto operator()(Source const& input) const -> T_To
-                requires isSimd_v<T_To> && (sizeof(T_To) == sizeof(Source))
-                         && std::is_trivially_copyable_v<typename T_To::value_type>
-                         && std::is_trivially_copyable_v<typename Source::value_type>
+                requires IsSimdBitsCompatible<T_To, Source>::value
             {
                 static_assert(isSimd_v<T_To>, "alpaka::bitCast: target must be an alpaka::Simd type");
                 static_assert(sizeof(T_To) == sizeof(Source), "alpaka::bitCast: Simd types must have equal size");
+                static_assert(
+                    T_To::width() * sizeof(typename T_To::value_type) == sizeof(T_To)
+                        && Source::width() * sizeof(typename Source::value_type) == sizeof(Source),
+                    "alpaka::bitCast: Simd lane layout must cover the total storage size");
+                static_assert(
+                    std::is_trivially_copyable_v<typename T_To::value_type>
+                        && std::is_trivially_copyable_v<typename Source::value_type>,
+                    "alpaka::bitCast: Simd value types must be trivially copyable");
                 if constexpr(std::is_trivially_copyable_v<Source> && std::is_trivially_copyable_v<T_To>)
                 {
                     return std::bit_cast<T_To>(input);

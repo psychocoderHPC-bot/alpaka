@@ -5,6 +5,7 @@
 #pragma once
 
 #include "alpaka/core/common.hpp"
+#include "alpaka/simd/concepts.hpp"
 #include "alpaka/trait.hpp"
 
 #include <bit>
@@ -42,9 +43,10 @@ namespace alpaka
             struct Op
             {
                 ALPAKA_FN_HOST_ACC constexpr auto operator()(T_Input const& input) const -> T_To
-                    requires std::is_trivially_copyable_v<T_Input>
+                    requires(!isSimd_v<T_Input> && !isSimd_v<T_To>
+                             && std::is_trivially_copyable_v<T_Input>
                              && std::is_trivially_copyable_v<T_To>
-                             && (sizeof(T_To) == sizeof(T_Input))
+                             && (sizeof(T_To) == sizeof(T_Input)))
                 {
                     static_assert(
                         std::is_trivially_copyable_v<T_Input>,
@@ -64,8 +66,8 @@ namespace alpaka
         template<typename T_To, typename T_Input>
         struct IsBitCastable
             : std::bool_constant<
-                  std::is_trivially_copyable_v<T_Input> && std::is_trivially_copyable_v<T_To>
-                  && (sizeof(T_To) == sizeof(T_Input))>
+                  (!isSimd_v<T_To> && !isSimd_v<T_Input>) && std::is_trivially_copyable_v<T_Input>
+                  && std::is_trivially_copyable_v<T_To> && (sizeof(T_To) == sizeof(T_Input))>
         {
         };
     } // namespace internal
@@ -127,10 +129,14 @@ namespace alpaka
      * alpaka::Simd<uint8_t, 4u> bytes = alpaka::bitCast<alpaka::Simd<uint8_t, 4u>>(alpaka::Simd<uint32_t, 1u>{});
      * @endcode
      *
-     * @tparam T_To The target type to which the input is bit-cast.
+     * If source and target types are identical, input is forwarded unchanged, preserving its value
+     * category/references. As with pCast, binding a reference to the result when the input is a
+     * temporary yields a dangling reference; keep the input alive or cast to a value type.
+     *
+     * @tparam T_To The target type to which the input is bit-cast (cv/ref qualifiers are stripped for
+     * the target type).
      * @param input The input value to be bit-cast.
-     * @return input reinterpreted as `T_To`; if source and target types are identical, input is forwarded
-     * unchanged (preserving value category).
+     * @return input reinterpreted as `T_To`; identical types forward input unchanged.
      */
     template<typename T_To>
     ALPAKA_FN_HOST_ACC constexpr decltype(auto) bitCast(auto&& input)

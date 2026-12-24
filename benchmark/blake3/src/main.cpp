@@ -1331,6 +1331,17 @@ namespace
         return digestMatches(words.data(), expectedHex);
     }
 
+    bool runRotrParitySelfTest()
+    {
+        using namespace blake3_bench;
+        using namespace alpaka;
+        return blake3RotrParityCheckHost<Simd<std::uint32_t, 1u>>()
+               && blake3RotrParityCheckHost<Simd<std::uint32_t, 2u>>()
+               && blake3RotrParityCheckHost<Simd<std::uint32_t, 3u>>()
+               && blake3RotrParityCheckHost<Simd<std::uint32_t, 4u>>()
+               && blake3RotrParityCheckHost<Simd<std::uint32_t, 8u>>();
+    }
+
     template<typename T_Impl>
     int dispatchQueue(auto& dev, Config const& cfg, auto timingPolicy, T_Impl&& impl)
     {
@@ -1433,6 +1444,11 @@ namespace
         {
             ++failures;
             std::cerr << "MISMATCH negative mutation/poison self-test failed\n";
+        }
+        if(!runRotrParitySelfTest())
+        {
+            ++failures;
+            std::cerr << "MISMATCH rotate bitCast vs shift parity self-test failed\n";
         }
 
         auto const* const vectors = testVectors;

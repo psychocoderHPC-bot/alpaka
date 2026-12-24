@@ -36,8 +36,9 @@
 
 // Host-only GCC/Clang builtins and std::simd helpers are valid only in a native host pass, not
 // in CUDA/HIP/SYCL device passes (including nvcc/hipcc translation passes).
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && !defined(__HIP__) \
-    && !defined(__SYCL_DEVICE_ONLY__) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && !defined(__CUDA__) \
+    && !defined(__HIP__) && !defined(__SYCL_DEVICE_ONLY__) && !defined(__CUDA_ARCH__) \
+    && !defined(__HIP_DEVICE_COMPILE__)
 #    define BLAKE3_BENCH_HOST_NATIVE_BUILTINS 1
 #else
 #    define BLAKE3_BENCH_HOST_NATIVE_BUILTINS 0
@@ -176,12 +177,20 @@ namespace blake3_bench
             return blake3RotrShift<N>(x);
     }
 
-    // Measured selection: the shared bitCast byte-shuffle rotate wins/ties on AVX2 host CPUs.
-    // AVX-512 hosts lower shift/or to vprord and GPU device code (CUDA/HIP/SYCL) was faster
-    // with shifts (H100 bitCast byte-shuffle regressed ~2-34%), so keep the shift path there.
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && !defined(__HIP__) \
-    && !defined(__SYCL_DEVICE_ONLY__) && !defined(__CUDA_ARCH__) \
-    && !(defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__ == 1) && !defined(__AVX512F__)
+    // Measured selection: the shared bitCast byte-shuffle rotate wins/ties on AVX2 host CPUs
+    // with std::simd trivially-copyable storage. AVX-512 hosts lower shift/or to vprord, GPU
+    // device code (CUDA/HIP/SYCL) and EmuSimd/no-std-simd hosts are faster/safer with shifts.
+    // BLAKE3_FORCE_BITCAST_ROTATE is an explicit measurement/testing override.
+#ifndef BLAKE3_FORCE_BITCAST_ROTATE
+#    define BLAKE3_FORCE_BITCAST_ROTATE 0
+#endif
+
+#if BLAKE3_FORCE_BITCAST_ROTATE
+#    define BLAKE3_BENCH_USE_BITCAST_ROTATE 1
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && !defined(__CUDA__) \
+    && !defined(__HIP__) && !defined(__SYCL_DEVICE_ONLY__) && !defined(__CUDA_ARCH__) \
+    && !(defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__ == 1) && !defined(__AVX512F__) \
+    && defined(ALPAKA_HAS_STD_SIMD) && ALPAKA_HAS_STD_SIMD
 #    define BLAKE3_BENCH_USE_BITCAST_ROTATE 1
 #else
 #    define BLAKE3_BENCH_USE_BITCAST_ROTATE 0
@@ -191,10 +200,43 @@ namespace blake3_bench
     ALPAKA_FN_INLINE ALPAKA_FN_ACC constexpr T_Simd blake3Rotr(T_Simd const& x)
     {
 #if BLAKE3_BENCH_USE_BITCAST_ROTATE
-        return blake3RotrBitCast<N>(x);
+        constexpr bool eligible
+            = (BLAKE3_FORCE_BITCAST_ROTATE != 0) || blake3LittleEndian;
+        if constexpr(eligible)
+        {
+            if constexpr(
+                (BLAKE3_FORCE_BITCAST_ROTATE != 0)
+                || (std::is_same_v<ALPAKA_TYPEOF(alpaka::thisApi()), alpaka::api::Host>
+                    && std::is_trivially_copyable_v<T_Simd>
+                    && std::is_trivially_copyable_v<typename T_Simd::Storage>))
+                return blake3RotrBitCast<N>(x);
+            else
+                return blake3RotrShift<N>(x);
+        }
+        else
+            return blake3RotrShift<N>(x);
 #else
         return blake3RotrShift<N>(x);
 #endif
+    }
+
+    /// Host self-test: bitCast byte-shuffle rotate must agree with the shift rotate on both
+    /// StdSimd and EmuSimd storage (non-power-of-two width) host Simd types.
+    template<typename T_Simd>
+    ALPAKA_FN_HOST bool blake3RotrParityCheckHost()
+    {
+        T_Simd x;
+        for(std::uint32_t i = 0u; i < T_Simd::width(); ++i)
+            x[i] = static_cast<std::uint32_t>(
+                (0x9E3779B9u * (i + 1u)) ^ (0xA5A5A5A5u >> (i & 7u)));
+        auto const b8 = blake3RotrBitCast<8u>(x);
+        auto const s8 = blake3RotrShift<8u>(x);
+        auto const b16 = blake3RotrBitCast<16u>(x);
+        auto const s16 = blake3RotrShift<16u>(x);
+        bool ok = true;
+        for(std::uint32_t i = 0u; i < T_Simd::width(); ++i)
+            ok = ok && (b8[i] == s8[i]) && (b16[i] == s16[i]);
+        return ok;
     }
 
     /// Chaining value / 32-byte hash output, one SIMD vector per word.
@@ -858,7 +900,8 @@ namespace blake3_bench
             bool const inputAlignedGroup
                 = (inputByteOffset % (static_cast<std::uint64_t>(W) * 4ull)) == 0ull;
 
-            bool const uniformChunkLen = T_Uniform || (chunksPerMsg == 1u) || ((msgSize % 1024ull) == 0ull);
+            [[maybe_unused]] bool const uniformChunkLen
+                = T_Uniform || (chunksPerMsg == 1u) || ((msgSize % 1024ull) == 0ull);
             std::uint64_t const uniformLen = (chunksPerMsg == 1u) ? msgSize : 1024ull;
             std::uint32_t const uniformBlockCount
                 = uniformLen == 0ull ? 1u : static_cast<std::uint32_t>((uniformLen + 63ull) / 64ull);

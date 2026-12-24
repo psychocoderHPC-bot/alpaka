@@ -29,6 +29,14 @@ option(
     "Disable -march=native so the blake3 benchmark binary is portable across host CPUs"
     OFF
 )
+option(
+    BLAKE3_FORCE_BITCAST_ROTATE
+    "Force bitCast byte-shuffle rotates instead of the measured shift selection (testing/measurement)"
+    OFF
+)
+if(BLAKE3_FORCE_BITCAST_ROTATE)
+    target_compile_definitions(blake3_alpaka PRIVATE BLAKE3_FORCE_BITCAST_ROTATE=1)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE AND NOT BLAKE3_PORTABLE_BUILD)
     # Match the reference benchmark's native CPU code generation so the portable SIMD path can
     # select the widest vector width supported by the build/run host. Note that -march=native
