@@ -34,6 +34,11 @@ portable build.
   fallback verification declines an incompatible opposite launch. Throughput
   uses logical bytes, while end-to-end transfer covers only the single shared
   buffer; the output prints this caveat with `inputBytes`.
+- `--queue=MODE`: queue policy `auto`, `blocking`, or `nonblocking`. `auto`
+  uses a blocking queue on CPU device kinds (caller thread executes directly,
+  avoiding callback-thread enqueue overhead) and a nonblocking queue on GPU
+  device kinds. Explicit `--queue=blocking` is rejected on GPU backends because
+  GPU blocking queues synchronize after every enqueue.
 - `--tree-fuse-height=N`, `--prefer-packed`, `--force-scalar`, `--verify`,
   `--no-verify`, `--backend=X`, `--require-backend=X`.
 

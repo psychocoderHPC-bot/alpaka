@@ -88,6 +88,10 @@ add_test(
     COMMAND blake3_alpaka --validate-simd --pack-budget=1
 )
 add_test(
+    NAME blake3_alpaka_queue_invalid_rejected
+    COMMAND blake3_alpaka --validate --queue=bogus
+)
+add_test(
     NAME blake3_alpaka_benchmark_smoke
     COMMAND blake3_alpaka --message-size=16384 --num-messages=16 --runs=2 --warmup=1 --verify
 )
@@ -119,6 +123,10 @@ add_test(
     NAME blake3_alpaka_benchmark_shared_input_verify_20chunks_forced_scalar
     COMMAND blake3_alpaka --message-size=20480 --num-messages=8 --runs=1 --verify --shared-input --force-scalar
 )
+add_test(
+    NAME blake3_alpaka_benchmark_blocking_queue_smoke
+    COMMAND blake3_alpaka --message-size=16384 --num-messages=16 --runs=2 --warmup=1 --verify --queue=blocking --backend=Cpu
+)
 
 set_tests_properties(
     blake3_alpaka_validate
@@ -146,6 +154,7 @@ set_tests_properties(
     blake3_alpaka_pack_budget_unsupported
     blake3_alpaka_validate_shared_input_rejected
     blake3_alpaka_validate_simd_pack_budget_1_rejected
+    blake3_alpaka_queue_invalid_rejected
     PROPERTIES
         WILL_FAIL TRUE
         TIMEOUT 30
@@ -160,5 +169,6 @@ set_tests_properties(
     blake3_alpaka_benchmark_shared_input_verify_3chunks
     blake3_alpaka_benchmark_shared_input_verify_3chunks_forced_scalar
     blake3_alpaka_benchmark_shared_input_verify_20chunks_forced_scalar
+    blake3_alpaka_benchmark_blocking_queue_smoke
     PROPERTIES TIMEOUT 120
 )

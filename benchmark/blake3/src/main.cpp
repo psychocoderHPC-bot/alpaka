@@ -65,6 +65,16 @@ namespace
     constexpr std::uint64_t SHORT_RUN_VERIFY_LIMIT = 64ull * 1024ull * 1024ull;
     constexpr int EXIT_VALIDATION_SKIP = 77;
 
+    enum class QueueMode
+    {
+        Auto,
+        Blocking,
+        NonBlocking
+    };
+
+    // CPU auto default selected by the T16 blocking vs nonblocking A/B measurements.
+    inline constexpr bool CPU_AUTO_BLOCKING = true;
+
     struct Config
     {
         std::uint64_t messageSize = 1024ull * 1024ull;
@@ -79,6 +89,7 @@ namespace
         bool forceScalar = false;
         bool preferPacked = false;
         bool sharedInput = false;
+        QueueMode queueMode = QueueMode::Auto;
         int verifyMode = -1; // -1 auto, 0 off, 1 on
         int treeFuseHeightOverride = -1; // -1 auto, 0 disable, >0 fuse height
         bool hasMessageSize = false;
@@ -116,6 +127,8 @@ namespace
                   << "  --verify             verify digests (default on for runs <= 64 MiB)\n"
                   << "  --no-verify          disable benchmark digest verification\n"
                   << "  --tree-fuse-height=N subtree tree-merge fusion height (0 disables)\n"
+                  << "  --queue=MODE         queue policy: auto (CPU blocking, GPU nonblocking), blocking,\n"
+                  << "                       or nonblocking; blocking is rejected on GPU backends\n"
                   << "  --require-backend=X  fail if no executed backend label contains X\n"
                   << "  --backend=X          execute only backends whose label contains X\n"
                   << "  --validate           validate against official BLAKE3 test vectors only\n"
@@ -373,6 +386,22 @@ namespace
                     return false;
                 }
                 cfg.packBudgetOverride = static_cast<std::uint32_t>(value);
+            }
+            else if(arg.rfind("--queue=", 0) == 0)
+            {
+                std::string const value = arg.substr(std::string("--queue=").size());
+                if(value == "auto")
+                    cfg.queueMode = QueueMode::Auto;
+                else if(value == "blocking")
+                    cfg.queueMode = QueueMode::Blocking;
+                else if(value == "nonblocking")
+                    cfg.queueMode = QueueMode::NonBlocking;
+                else
+                {
+                    std::cerr << "Invalid --queue=" << value
+                              << " (expected auto, blocking, or nonblocking)\n";
+                    return false;
+                }
             }
             else if(arg.rfind("--require-backend=", 0) == 0)
             {
@@ -1302,11 +1331,45 @@ namespace
         return digestMatches(words.data(), expectedHex);
     }
 
-    int runValidation(
+    template<typename T_Impl>
+    int dispatchQueue(auto& dev, Config const& cfg, auto timingPolicy, T_Impl&& impl)
+    {
+        using namespace alpaka;
+        using KindType = ALPAKA_TYPEOF(dev.getDeviceKind());
+        constexpr bool cpuKind = std::same_as<KindType, alpaka::deviceKind::Cpu>
+                                 || std::same_as<KindType, alpaka::deviceKind::NumaCpu>;
+        if constexpr(cpuKind)
+        {
+            bool const useBlocking = cfg.queueMode == QueueMode::Blocking
+                                     || (cfg.queueMode == QueueMode::Auto && CPU_AUTO_BLOCKING);
+            if(useBlocking)
+            {
+                auto queue = dev.makeQueue(queueKind::blocking, timingPolicy);
+                return impl(queue);
+            }
+            auto queue = dev.makeQueue(queueKind::nonBlocking, timingPolicy);
+            return impl(queue);
+        }
+        else
+        {
+            if(cfg.queueMode == QueueMode::Blocking)
+            {
+                std::cerr << "Invalid --queue=blocking: blocking GPU queues are disabled in this benchmark; "
+                             "use --queue=auto or --queue=nonblocking\n";
+                return EXIT_FAILURE;
+            }
+            auto queue = dev.makeQueue(queueKind::nonBlocking, timingPolicy);
+            return impl(queue);
+        }
+    }
+
+    template<typename T_Queue>
+    int runValidationImpl(
         auto& dev,
         auto const& exec,
         Config const& cfg,
-        RunCounters& counters)
+        RunCounters& counters,
+        T_Queue& queue)
     {
         using namespace alpaka;
         using namespace blake3_bench;
@@ -1344,7 +1407,6 @@ namespace
         std::size_t const maxHashWords = static_cast<std::size_t>(maxHashWords64);
         std::size_t const maxPlanWords = static_cast<std::size_t>(maxPlanWords64);
 
-        auto queue = dev.makeQueue();
         auto dInput = onHost::alloc<std::uint8_t>(dev, maxInputBytes);
         auto hInput = onHost::allocHost<std::uint8_t>(maxInputBytes);
         auto dNode = onHost::alloc<std::uint32_t>(dev, maxNodeWords);
@@ -1710,6 +1772,20 @@ namespace
         return failures == 0u ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
+    int runValidation(
+        auto& dev,
+        auto const& exec,
+        Config const& cfg,
+        RunCounters& counters)
+    {
+        using namespace alpaka;
+        return dispatchQueue(
+            dev,
+            cfg,
+            timing::disabled,
+            [&](auto& queue) { return runValidationImpl(dev, exec, cfg, counters, queue); });
+    }
+
     struct TimingStats
     {
         double median = 0.0;
@@ -1861,11 +1937,13 @@ namespace
         }
     }
 
-    int runBenchmark(
+    template<typename T_Queue>
+    int runBenchmarkImpl(
         auto& dev,
         auto const& exec,
         Config const& cfg,
-        RunCounters& counters)
+        RunCounters& counters,
+        T_Queue& queue)
     {
         using namespace alpaka;
         using namespace blake3_bench;
@@ -1887,7 +1965,6 @@ namespace
         std::size_t const planWords = std::max<std::size_t>(4u, sizeInfo.planWords);
         TreePlanHost const plan = buildTreePlan(chunksPerMsg);
 
-        auto queue = dev.makeQueue(queueKind::nonBlocking, timing::enabled);
         auto dInput = onHost::alloc<std::uint8_t>(dev, inputBytes);
         auto hInput = onHost::allocHost<std::uint8_t>(inputBytes);
         auto dNode = onHost::alloc<std::uint32_t>(dev, nodeWords);
@@ -1948,6 +2025,8 @@ namespace
                   << "  execution mode: " << describeFullMode(primary) << "\n"
                   << "  chunkFrameSpec: " << primary.chunkFrame << "\n";
         printLaunchStats(primary, true);
+        std::cout << "  queue: " << queue.getQueueKind().getName() << " (timing="
+                  << queue.getTiming().getName() << ")\n";
         if(cfg.sharedInput)
         {
             std::cout << "  note: shared-input physical input buffer=" << inputBytes
@@ -2144,6 +2223,20 @@ namespace
             std::cout << "  verification: skipped (use --verify to enable for large runs)\n";
         }
         return EXIT_SUCCESS;
+    }
+
+    int runBenchmark(
+        auto& dev,
+        auto const& exec,
+        Config const& cfg,
+        RunCounters& counters)
+    {
+        using namespace alpaka;
+        return dispatchQueue(
+            dev,
+            cfg,
+            timing::enabled,
+            [&](auto& queue) { return runBenchmarkImpl(dev, exec, cfg, counters, queue); });
     }
 
     int runExample(
