@@ -600,17 +600,29 @@ namespace blake3_bench
         bool inputAlignedGroup,
         std::uint64_t nextPackBase,
         bool nextPackValid,
+        bool aliasWrap,
+        std::uint32_t aliasJobBase,
+        std::uint32_t aliasChunksPerMsg,
         std::uint32_t* msgRows)
     {
         bool const fullBlock
             = static_cast<std::uint64_t>(blockIdx) * 64ull + 64ull <= static_cast<std::uint64_t>(chunkLen);
+        auto laneChunkIndex = [&](std::uint32_t const lane) -> std::uint64_t
+        {
+            if(aliasWrap)
+                return (static_cast<std::uint64_t>(aliasJobBase) + static_cast<std::uint64_t>(lane))
+                       % static_cast<std::uint64_t>(aliasChunksPerMsg);
+            return chunkIndexBase
+                   + static_cast<std::uint64_t>(lane) * static_cast<std::uint64_t>(laneStrideChunks);
+        };
         // The aligned raw-byte fast paths interpret memory bytes as little-endian words.
-        // Big-endian hosts fall through to blake3SafeLaneWord.
+        // Big-endian hosts and shared-input packs crossing a message boundary fall through to
+        // byte-safe per-lane loads.
         if constexpr(blake3LittleEndian)
         {
             if constexpr(W == 1u)
             {
-                if(fullBlock && inputAlignedGroup)
+                if(!aliasWrap && fullBlock && inputAlignedGroup)
                 {
                     std::uint8_t const* ptr
                         = inputPtr + chunkIndexBase * 1024ull + static_cast<std::uint64_t>(blockIdx) * 64ull;
@@ -620,7 +632,7 @@ namespace blake3_bench
             }
             else
             {
-                if(fullBlock && inputAlignedGroup)
+                if(!aliasWrap && fullBlock && inputAlignedGroup)
                 {
                     using S = alpaka::Simd<std::uint32_t, W>;
                     constexpr std::uint32_t groups = 16u / W;
@@ -677,7 +689,7 @@ namespace blake3_bench
                     }
                     return;
                 }
-                else if(fullBlock && inputAligned4)
+                else if(!aliasWrap && fullBlock && inputAligned4)
                 {
                     // Scalar fallback when the group vector load alignment is unavailable.
                     std::uint64_t const blockByteOffset = static_cast<std::uint64_t>(blockIdx) * 64ull;
@@ -698,8 +710,7 @@ namespace blake3_bench
         }
         for(std::uint32_t l = 0u; l < W; ++l)
         {
-            std::uint64_t const chunkIndex
-                = chunkIndexBase + static_cast<std::uint64_t>(l) * laneStrideChunks;
+            std::uint64_t const chunkIndex = laneChunkIndex(l);
             std::uint8_t const* chunkBase = inputPtr + chunkIndex * 1024ull;
             for(std::uint32_t k = 0u; k < 16u; ++k)
                 msgRows[k * W + l] = blake3SafeLaneWord(chunkBase, chunkLen, blockIdx, k);
@@ -880,12 +891,25 @@ namespace blake3_bench
                 std::uint64_t inputChunkBase = static_cast<std::uint64_t>(baseJob);
                 std::uint32_t inputLaneStride = 1u;
                 std::uint64_t inputNextPackBase = nextPackBase;
+                bool const aliasPackWraps
+                    = aliasInput && (W > 1u) && ((chunksPerMsg % W) != 0u);
                 if(aliasInput)
                 {
-                    if constexpr(W == 1u)
+                    if(aliasPackWraps)
+                    {
+                        // Shared-input pack crosses a logical message boundary: map each lane by
+                        // job % chunksPerMsg and use the byte-safe non-group block loader.
+                        inputChunkBase = 0ull;
+                        inputLaneStride = 0u;
+                        inputNextPackBase = 0ull;
+                    }
+                    else if constexpr(W == 1u)
                     {
                         inputChunkBase = static_cast<std::uint64_t>(baseJob % chunksPerMsg);
                         inputLaneStride = 0u;
+                        inputNextPackBase
+                            = (static_cast<std::uint64_t>(baseJob) + packStrideJobs)
+                              % static_cast<std::uint64_t>(chunksPerMsg);
                     }
                     else
                     {
@@ -893,14 +917,15 @@ namespace blake3_bench
                         inputChunkBase = static_cast<std::uint64_t>(
                             baseJob - msgIdx * chunksPerMsg);
                         inputLaneStride = 1u;
+                        inputNextPackBase
+                            = (static_cast<std::uint64_t>(baseJob) + packStrideJobs)
+                              % static_cast<std::uint64_t>(chunksPerMsg);
                     }
-                    inputNextPackBase
-                        = (static_cast<std::uint64_t>(baseJob) + packStrideJobs)
-                          % static_cast<std::uint64_t>(chunksPerMsg);
                 }
                 bool const nextPackValid
-                    = nextPackBase + static_cast<std::uint64_t>(W)
-                      <= static_cast<std::uint64_t>(totalJobs);
+                    = !aliasPackWraps
+                      && nextPackBase + static_cast<std::uint64_t>(W)
+                             <= static_cast<std::uint64_t>(totalJobs);
                 for(std::uint32_t b = 0u; b < uniformBlockCount; ++b)
                 {
                     blake3LoadUniformBlock<W>(
@@ -913,6 +938,9 @@ namespace blake3_bench
                         inputAlignedGroup,
                         inputNextPackBase,
                         nextPackValid,
+                        aliasPackWraps,
+                        baseJob,
+                        chunksPerMsg,
                         msgRows);
                     bool const last = (b + 1u == uniformBlockCount);
                     std::uint32_t const blockLen = last ? uniformLastLen : 64u;

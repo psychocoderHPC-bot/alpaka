@@ -405,6 +405,12 @@ namespace
             std::cerr << "Invalid combination: --shared-input is not supported with --validate/--validate-simd\n";
             return false;
         }
+        if(cfg.validateSimdOnly && cfg.packBudgetOverride == 1u)
+        {
+            std::cerr << "Invalid combination: --validate-simd requires packed SIMD width > 1, "
+                         "incompatible with --pack-budget=1\n";
+            return false;
+        }
 
         if(cfg.hasTotalSize)
         {
@@ -951,7 +957,11 @@ namespace
             KernelStats stats;
             std::uint32_t concurrencyBytes;
         };
-        auto chooseKernel = [&](std::uint64_t jobs, bool requestedScalar) -> Decision
+        // Native host vector widths beyond 128-bit bytes would exceed the supported budget table;
+        // clamp the automatic packed default to the largest instantiated byte budget (64 bytes).
+        std::uint32_t const defaultPackedBytes
+            = archWidth >= 16u ? 64u : std::max<std::uint32_t>(4u, archWidth * 4u);
+        auto chooseKernel = [&](std::uint64_t jobs, bool requestedScalar, bool aliasChunk) -> Decision
         {
             std::uint32_t concurrencyBytes = 4u;
             if(!requestedScalar)
@@ -959,9 +969,9 @@ namespace
                 if(cfg.packBudgetOverride != 0u)
                     concurrencyBytes = cfg.packBudgetOverride * static_cast<std::uint32_t>(sizeof(std::uint32_t));
                 else if(cpuKind)
-                    concurrencyBytes = archWidth * static_cast<std::uint32_t>(sizeof(std::uint32_t));
+                    concurrencyBytes = defaultPackedBytes;
                 else if(preferPacked)
-                    concurrencyBytes = archWidth * static_cast<std::uint32_t>(sizeof(std::uint32_t));
+                    concurrencyBytes = defaultPackedBytes;
                 else
                 {
                     // Packed W=2 wins on large grids for mid-SM devices (V100 mps80,
@@ -979,6 +989,30 @@ namespace
                         concurrencyBytes = 4u;
                 }
             }
+            if(aliasChunk && cfg.sharedInput && concurrencyBytes > 4u)
+            {
+                blake3_bench::Blake3SimdPackConfig const requestedCfg
+                    = blake3_bench::blake3SimdPackConfig(archWidth, cachelineBytes, concurrencyBytes);
+                std::uint32_t const maxWidth = std::max<std::uint32_t>(1u, requestedCfg.simdWidth);
+                std::uint32_t compatibleWidth = 1u;
+                for(std::uint32_t w = maxWidth; w > 1u; w >>= 1u)
+                {
+                    if(chunksPerMsg != 0u && (chunksPerMsg % w) == 0u)
+                    {
+                        compatibleWidth = w;
+                        break;
+                    }
+                }
+                // Shared-input packs must stay inside one logical message: select the largest
+                // power-of-two divisor of chunksPerMsg, or scalar W=1 when none exists.
+                if(compatibleWidth != requestedCfg.simdWidth)
+                {
+                    concurrencyBytes = compatibleWidth <= 1u
+                                           ? 4u
+                                           : compatibleWidth
+                                                 * static_cast<std::uint32_t>(sizeof(std::uint32_t));
+                }
+            }
             blake3_bench::Blake3SimdPackConfig const simdCfg
                 = blake3_bench::blake3SimdPackConfig(archWidth, cachelineBytes, concurrencyBytes);
             std::uint32_t const elementsPerFnCall = std::max<std::uint32_t>(
@@ -988,7 +1022,7 @@ namespace
             return {shape, computeKernelStats(jobs, shape, dev, concurrencyBytes), concurrencyBytes};
         };
 
-        Decision const chunkDecision = chooseKernel(totalChunks, forceScalar);
+        Decision const chunkDecision = chooseKernel(totalChunks, forceScalar, cfg.sharedInput);
         std::uint32_t const fuseHeight = chooseTreeFuseHeight(
             plan,
             chunksPerMsg,
@@ -1020,7 +1054,7 @@ namespace
                     break;
                 }
             }
-            Decision const fd = chooseKernel(fuseJobs, forceScalar);
+            Decision const fd = chooseKernel(fuseJobs, forceScalar, false);
             fusedShape = fd.shape;
             fusedStats = fd.stats;
             fusedConcurrencyBytes = fd.concurrencyBytes;
@@ -1055,7 +1089,7 @@ namespace
             if(jobs64 > std::numeric_limits<std::uint32_t>::max())
                 throw std::runtime_error("Tree merge level job count exceeds 32-bit range");
             std::uint32_t const jobs = static_cast<std::uint32_t>(jobs64);
-            Decision const d = chooseKernel(jobs, forceScalar);
+            Decision const d = chooseKernel(jobs, forceScalar, false);
             prepared.levels.emplace_back(
                 makeFrame(d.shape),
                 level.height,
@@ -1087,6 +1121,17 @@ namespace
             "Unsupported SimdAlgo concurrency budget: " + std::to_string(concurrencyBytes));
     }
 
+    template<typename T_Launch>
+    bool sharedInputLaunchCompatible(T_Launch const& launch)
+    {
+        if(!launch.sharedInput)
+            return true;
+        if(!launch.chunkUniform)
+            return false;
+        std::uint32_t const width = launch.chunkStats.simdWidth;
+        return width <= 1u || (launch.chunksPerMsg % width) == 0u;
+    }
+
     template<typename T_Exec>
     void enqueueAll(
         auto const& queue,
@@ -1098,6 +1143,13 @@ namespace
         std::uint64_t inputByteOffset)
     {
         using namespace alpaka;
+        // Invariant guard before enqueueing: shared-input alias mapping requires uniform chunks
+        // and a SIMD width that divides chunksPerMsg (or scalar W=1).
+        if(!sharedInputLaunchCompatible(launch))
+            throw std::runtime_error(
+                "Internal error: incompatible shared-input launch (chunksPerMsg="
+                + std::to_string(launch.chunksPerMsg) + ", W="
+                + std::to_string(launch.chunkStats.simdWidth) + ")");
         bool const rootChunk = launch.chunksPerMsg == 1u;
         dispatchConcurrency(
             launch.chunkConcurrencyBytes,
@@ -1313,6 +1365,7 @@ namespace
         std::uint64_t autoScalarJobsTotal = 0ull;
         std::uint64_t autoPackedLaunches = 0ull;
         std::uint64_t autoExpectedPackedLaunches = 0ull;
+        std::uint32_t autoMaxSimdWidth = 0u;
 
         if(!runNegativeMutationSelfTest())
         {
@@ -1347,7 +1400,7 @@ namespace
                 len,
                 nodeCount,
                 valMessages,
-                false,
+                cfg.forceScalar,
                 cfg,
                 true);
             PreparedLaunch<std::decay_t<decltype(exec)>> const scalarLaunch = prepareLaunch(
@@ -1382,9 +1435,19 @@ namespace
             std::uint64_t autoFusedScalar = autoLaunch.useFusedTree ? autoLaunch.fusedStats.scalarJobs : 0ull;
             autoSimdJobsTotal += autoChunkSimd + autoLevelSimd + autoFusedSimd;
             autoScalarJobsTotal += autoChunkScalar + autoLevelScalar + autoFusedScalar;
+            autoMaxSimdWidth = std::max(autoMaxSimdWidth, autoLaunch.chunkStats.simdWidth);
+            if(autoLaunch.useFusedTree)
+                autoMaxSimdWidth = std::max(autoMaxSimdWidth, autoLaunch.fusedStats.simdWidth);
+            for(auto const& level : autoLaunch.levels)
+            {
+                if(autoLaunch.useFusedTree && level.height <= autoLaunch.fuseHeight)
+                    continue;
+                autoMaxSimdWidth = std::max(autoMaxSimdWidth, level.stats.simdWidth);
+            }
 
             // Verify that an expected width>1 SIMD path actually executes the packed loop.
-            bool const expectPackedPath = archWidth > 1u && cfg.packBudgetOverride != 1u;
+            bool const expectPackedPath
+                = archWidth > 1u && cfg.packBudgetOverride != 1u && !cfg.forceScalar;
             if(expectPackedPath)
             {
                 auto checkExpectedPack = [&](char const* name, KernelStats const& st, std::uint64_t jobs)
@@ -1474,7 +1537,8 @@ namespace
                 std::vector<std::uint32_t> autoHashes(static_cast<std::size_t>(valMessages) * 8u, 0u);
                 bool haveAuto = false;
 
-                std::uint32_t const modeCount = cfg.validateSimdOnly ? 1u : 2u;
+                std::uint32_t const modeCount
+                    = cfg.validateSimdOnly ? 1u : (cfg.forceScalar ? 1u : 2u);
                 for(std::uint32_t modeIdx = 0u; modeIdx < modeCount; ++modeIdx)
                 {
                     bool const forceScalar = modeIdx == 1u;
@@ -1626,11 +1690,23 @@ namespace
         std::cout << "  validation SIMD stats: packedLaunchCount=" << autoPackedLaunches << "/"
                   << autoExpectedPackedLaunches << ", packedJobs=" << autoSimdJobsTotal
                   << ", scalarRemainderJobs=" << autoScalarJobsTotal << "\n";
+        std::string autoModeLabel;
+        if(autoSimdJobsTotal > 0ull)
+        {
+            autoModeLabel = "simd-packed(W=" + std::to_string(autoMaxSimdWidth) + ")";
+            if(autoScalarJobsTotal > 0ull)
+                autoModeLabel += "+scalar-remainder";
+        }
+        else
+            autoModeLabel = "scalar-only";
+        std::string const vectorModeLabel
+            = cfg.validateSimdOnly
+                  ? "simd-only[" + autoModeLabel + "]"
+                  : (cfg.forceScalar ? "scalar-only" : "{auto[" + autoModeLabel + "],scalar}");
         std::cout << "  validation: " << (cases - std::min(cases, failures)) << "/" << cases
                   << " cases passed (" << numTestVectors
-                  << " vector lengths x {aligned,unaligned} x "
-                  << (cfg.validateSimdOnly ? "simd-packed" : "{simd,scalar}") << ", " << valMessages
-                  << " messages each)\n";
+                  << " vector lengths x {aligned,unaligned} x " << vectorModeLabel << ", "
+                  << valMessages << " messages each)\n";
         return failures == 0u ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
@@ -1850,19 +1926,15 @@ namespace
             cfg,
             cfg.preferPacked);
 
-        if(cfg.sharedInput)
+        if(cfg.sharedInput && !sharedInputLaunchCompatible(primary))
         {
             // Alias mapping reads one shared message buffer. Uniform chunks are required for the
             // uniform kernel, and packed SIMD lanes require chunksPerMsg to be divisible by the
             // selected SIMD width (not merely the architecture width).
             std::uint32_t const selectedWidth = primary.chunkStats.simdWidth;
-            if(!primary.chunkUniform
-               || (selectedWidth > 1u && (chunksPerMsg % selectedWidth) != 0u))
-            {
-                std::cout << "  --shared-input requires uniform chunks and, for selected W="
-                          << selectedWidth << ", chunksPerMsg divisible by SIMD width\n";
-                return EXIT_FAILURE;
-            }
+            std::cout << "  --shared-input requires uniform chunks and, for selected W="
+                      << selectedWidth << ", chunksPerMsg divisible by SIMD width\n";
+            return EXIT_FAILURE;
         }
 
         std::cout << "  messageSize=" << cfg.messageSize << " bytes, numMessages=" << cfg.numMessages
@@ -2026,24 +2098,43 @@ namespace
                 std::string const oppositeMode = describeFullMode(opposite);
                 if(oppositeMode == modeLabel)
                 {
-                    ok = false;
-                    std::cerr << "FAIL verification opposite launch has identical mode (" << modeLabel
-                              << "); dispatch was not differentiated\n";
-                }
-                enqueueAll(queue, dInput, dNode, dHash, dPlan, opposite, 0ull);
-                onHost::memcpy(queue, hHash, dHash, hashWords);
-                onHost::wait(queue);
-                for(std::size_t i = 0; i < baseline.size(); ++i)
-                {
-                    if(hHashPtr[i] != baseline[i])
+                    if(cfg.sharedInput)
+                    {
+                        std::cout << "  verification [" << modeLabel << "]: SKIP (shared-input "
+                                  << "chunksPerMsg=" << chunksPerMsg
+                                  << " has no alternate compatible mode; opposite launch declined)\n";
+                    }
+                    else
                     {
                         ok = false;
-                        break;
+                        std::cerr << "FAIL verification opposite launch has identical mode (" << modeLabel
+                                  << "); dispatch was not differentiated\n";
                     }
                 }
-                std::cout << "  verification [" << modeLabel << "]: "
-                          << (ok ? "PASS" : "FAIL") << " primary vs opposite [" << oppositeMode
-                          << "] hashes match for " << cfg.numMessages << " messages\n";
+                else if(!sharedInputLaunchCompatible(opposite))
+                {
+                    ok = false;
+                    std::cerr << "FAIL verification opposite shared-input launch is incompatible "
+                              << "(chunksPerMsg=" << chunksPerMsg << ", W="
+                              << opposite.chunkStats.simdWidth << ")\n";
+                }
+                else
+                {
+                    enqueueAll(queue, dInput, dNode, dHash, dPlan, opposite, 0ull);
+                    onHost::memcpy(queue, hHash, dHash, hashWords);
+                    onHost::wait(queue);
+                    for(std::size_t i = 0; i < baseline.size(); ++i)
+                    {
+                        if(hHashPtr[i] != baseline[i])
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    std::cout << "  verification [" << modeLabel << "]: "
+                              << (ok ? "PASS" : "FAIL") << " primary vs opposite [" << oppositeMode
+                              << "] hashes match for " << cfg.numMessages << " messages\n";
+                }
             }
             if(!ok)
                 return EXIT_FAILURE;

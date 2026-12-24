@@ -29,7 +29,7 @@ option(
     "Disable -march=native so the blake3 benchmark binary is portable across host CPUs"
     OFF
 )
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT BLAKE3_PORTABLE_BUILD)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE AND NOT BLAKE3_PORTABLE_BUILD)
     # Match the reference benchmark's native CPU code generation so the portable SIMD path can
     # select the widest vector width supported by the build/run host. Note that -march=native
     # makes the resulting binary host-specific; configure with -DBLAKE3_PORTABLE_BUILD=ON for a
@@ -68,12 +68,24 @@ add_test(
     COMMAND blake3_alpaka --validate-simd --pack-budget=4
 )
 add_test(
+    NAME blake3_alpaka_validate_pack_budget_w2
+    COMMAND blake3_alpaka --validate --pack-budget=2
+)
+add_test(
+    NAME blake3_alpaka_validate_tree_fused_scalar
+    COMMAND blake3_alpaka --validate --tree-fuse-height=5 --force-scalar
+)
+add_test(
     NAME blake3_alpaka_pack_budget_unsupported
     COMMAND blake3_alpaka --validate --pack-budget=32
 )
 add_test(
     NAME blake3_alpaka_validate_shared_input_rejected
     COMMAND blake3_alpaka --validate --shared-input
+)
+add_test(
+    NAME blake3_alpaka_validate_simd_pack_budget_1_rejected
+    COMMAND blake3_alpaka --validate-simd --pack-budget=1
 )
 add_test(
     NAME blake3_alpaka_benchmark_smoke
@@ -95,6 +107,18 @@ add_test(
     NAME blake3_alpaka_benchmark_shared_input_verify
     COMMAND blake3_alpaka --message-size=20480 --num-messages=8 --runs=1 --verify --shared-input --pack-budget=4
 )
+add_test(
+    NAME blake3_alpaka_benchmark_shared_input_verify_3chunks
+    COMMAND blake3_alpaka --message-size=3072 --num-messages=64 --runs=1 --verify --shared-input
+)
+add_test(
+    NAME blake3_alpaka_benchmark_shared_input_verify_3chunks_forced_scalar
+    COMMAND blake3_alpaka --message-size=3072 --num-messages=64 --runs=1 --verify --shared-input --force-scalar
+)
+add_test(
+    NAME blake3_alpaka_benchmark_shared_input_verify_20chunks_forced_scalar
+    COMMAND blake3_alpaka --message-size=20480 --num-messages=8 --runs=1 --verify --shared-input --force-scalar
+)
 
 set_tests_properties(
     blake3_alpaka_validate
@@ -102,6 +126,8 @@ set_tests_properties(
     blake3_alpaka_validate_tree_fused
     blake3_alpaka_validate_simd_gpu_w2
     blake3_alpaka_validate_simd_w4
+    blake3_alpaka_validate_pack_budget_w2
+    blake3_alpaka_validate_tree_fused_scalar
     PROPERTIES
         TIMEOUT 300
 )
@@ -119,6 +145,7 @@ set_tests_properties(
 set_tests_properties(
     blake3_alpaka_pack_budget_unsupported
     blake3_alpaka_validate_shared_input_rejected
+    blake3_alpaka_validate_simd_pack_budget_1_rejected
     PROPERTIES
         WILL_FAIL TRUE
         TIMEOUT 30
@@ -130,5 +157,8 @@ set_tests_properties(
     blake3_alpaka_benchmark_shared_input_packed_smoke
     blake3_alpaka_benchmark_verify_fallback_smoke
     blake3_alpaka_benchmark_shared_input_verify
+    blake3_alpaka_benchmark_shared_input_verify_3chunks
+    blake3_alpaka_benchmark_shared_input_verify_3chunks_forced_scalar
+    blake3_alpaka_benchmark_shared_input_verify_20chunks_forced_scalar
     PROPERTIES TIMEOUT 120
 )
