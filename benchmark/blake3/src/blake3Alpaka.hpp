@@ -180,17 +180,17 @@ namespace blake3_bench
     // Measured selection: the shared bitCast byte-shuffle rotate wins/ties on AVX2 host CPUs
     // with std::simd trivially-copyable storage. AVX-512 hosts lower shift/or to vprord, GPU
     // device code (CUDA/HIP/SYCL) and EmuSimd/no-std-simd hosts are faster/safer with shifts.
-    // BLAKE3_FORCE_BITCAST_ROTATE is an explicit measurement/testing override.
+    // BLAKE3_FORCE_BITCAST_ROTATE only overrides the host StdSimd/trivially-copyable selection;
+    // it never enables the bitCast rotate in device passes and little-endian stays mandatory.
 #ifndef BLAKE3_FORCE_BITCAST_ROTATE
 #    define BLAKE3_FORCE_BITCAST_ROTATE 0
 #endif
 
-#if BLAKE3_FORCE_BITCAST_ROTATE
+#if !BLAKE3_BENCH_HOST_NATIVE_BUILTINS
+#    define BLAKE3_BENCH_USE_BITCAST_ROTATE 0
+#elif BLAKE3_FORCE_BITCAST_ROTATE
 #    define BLAKE3_BENCH_USE_BITCAST_ROTATE 1
-#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && !defined(__CUDA__) \
-    && !defined(__HIP__) && !defined(__SYCL_DEVICE_ONLY__) && !defined(__CUDA_ARCH__) \
-    && !(defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__ == 1) && !defined(__AVX512F__) \
-    && defined(ALPAKA_HAS_STD_SIMD) && ALPAKA_HAS_STD_SIMD
+#elif !defined(__AVX512F__) && defined(ALPAKA_HAS_STD_SIMD) && ALPAKA_HAS_STD_SIMD
 #    define BLAKE3_BENCH_USE_BITCAST_ROTATE 1
 #else
 #    define BLAKE3_BENCH_USE_BITCAST_ROTATE 0
@@ -200,9 +200,8 @@ namespace blake3_bench
     ALPAKA_FN_INLINE ALPAKA_FN_ACC constexpr T_Simd blake3Rotr(T_Simd const& x)
     {
 #if BLAKE3_BENCH_USE_BITCAST_ROTATE
-        constexpr bool eligible
-            = (BLAKE3_FORCE_BITCAST_ROTATE != 0) || blake3LittleEndian;
-        if constexpr(eligible)
+        // Little-endian is a hard precondition for the byte-shuffle algorithm, including FORCE.
+        if constexpr(blake3LittleEndian)
         {
             if constexpr(
                 (BLAKE3_FORCE_BITCAST_ROTATE != 0)

@@ -43,6 +43,8 @@ namespace
     using U32x4 = Simd<std::uint32_t, 4u>;
     using U8x16 = Simd<std::uint8_t, 16u>;
     using U16x8 = Simd<std::uint16_t, 8u>;
+    using U8x4 = Simd<std::uint8_t, 4u>; // same total size as uint32_t
+    using U16x2 = Simd<std::uint16_t, 2u>; // same total size as uint32_t
     using NonTrivialSimd4 = Simd<NonTrivial, 4u, typename alpaka::trait::GetSimdStorageType<
                                                        alpaka::api::Host,
                                                        NonTrivial,
@@ -84,6 +86,15 @@ namespace
     static_assert(!isBitCastable_v<U8x16, std::uint8_t>);
     static_assert(!IsBitCastCallable<std::uint32_t, U32x4>);
     static_assert(!IsBitCastCallable<U32x4, std::uint32_t>);
+    // Same-size scalar<->Simd casts are still rejected by the !isSimd_v guard in both directions.
+    static_assert(!isBitCastable_v<std::uint32_t, U8x4>);
+    static_assert(!isBitCastable_v<U8x4, std::uint32_t>);
+    static_assert(!isBitCastable_v<std::uint32_t, U16x2>);
+    static_assert(!isBitCastable_v<U16x2, std::uint32_t>);
+    static_assert(!IsBitCastCallable<std::uint32_t, U8x4>);
+    static_assert(!IsBitCastCallable<U8x4, std::uint32_t>);
+    static_assert(!IsBitCastCallable<std::uint32_t, U16x2>);
+    static_assert(!IsBitCastCallable<U16x2, std::uint32_t>);
     // Non-trivial Simd element types are rejected in both directions.
     static_assert(!isBitCastable_v<NonTrivialSimd4, U32x4>);
     static_assert(!isBitCastable_v<U32x4, NonTrivialSimd4>);
