@@ -39,15 +39,23 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
+#include <unordered_set>
 #include <string>
 #include <tuple>
 #include <vector>
+
+#if defined(__linux__)
+#    include <sched.h>
+#endif
 
 namespace
 {
@@ -63,16 +71,20 @@ namespace
         std::uint32_t warmup = 2u;
         std::uint32_t blocksOverride = 0u;
         std::uint32_t frameExtentOverride = 0u;
+        std::uint32_t packBudgetOverride = 0u; // SimdAlgo concurrency budget in u32 elements, 0 auto
         bool validateOnly = false;
         bool validateSimdOnly = false;
         bool forceScalar = false;
         bool preferPacked = false;
+        bool sharedInput = false;
         int verifyMode = -1; // -1 auto, 0 off, 1 on
+        int treeFuseHeightOverride = -1; // -1 auto, 0 disable, >0 fuse height
         bool hasMessageSize = false;
         bool hasNumMessages = false;
         bool hasTotalSize = false;
         std::uint64_t totalSize = 0ull;
         std::string requireBackend;
+        std::string backendFilter;
     };
 
     struct RunCounters
@@ -92,11 +104,15 @@ namespace
                   << "  --warmup=N           warmup runs (default 2)\n"
                   << "  --blocks=N           override FrameSpec number of frames/blocks\n"
                   << "  --frame-extent=N     override FrameSpec frame extent/threads per block\n"
+                  << "  --pack-budget=N      SimdAlgo concurrency budget in u32 elements (auto; 1=W1, 2=W2, 4=W4, 16=W16)\n"
+                  << "  --shared-input       all logical messages read one shared input message (fair working set)\n"
                   << "  --prefer-packed      keep SimdAlgo packed SIMD loop active\n"
                   << "  --force-scalar       force SIMD width 1 scalar path\n"
                   << "  --verify             verify digests (default on for runs <= 64 MiB)\n"
                   << "  --no-verify          disable benchmark digest verification\n"
+                  << "  --tree-fuse-height=N subtree tree-merge fusion height (0 disables)\n"
                   << "  --require-backend=X  fail if no executed backend label contains X\n"
+                  << "  --backend=X          execute only backends whose label contains X\n"
                   << "  --validate           validate against official BLAKE3 test vectors only\n"
                   << "  --validate-simd      validate only the width>1 SIMD packed path\n"
                   << "  --help               show this help\n";
@@ -196,7 +212,8 @@ namespace
         std::uint64_t inputBytes64 = 0ull;
         std::uint64_t nodeWords64 = 0ull;
         std::uint64_t hashWords64 = 0ull;
-        if(!checkedMul(totalChunks64, 1024ull, inputBytes64)
+        std::uint64_t const inputChunks64 = cfg.sharedInput ? chunks64 : totalChunks64;
+        if(!checkedMul(inputChunks64, 1024ull, inputBytes64)
            || inputBytes64 > std::numeric_limits<std::size_t>::max()
            || !checkedMul(cfg.numMessages, nodeCount64, nodeWords64)
            || !checkedMul(nodeWords64, 8ull, nodeWords64)
@@ -244,6 +261,10 @@ namespace
             {
                 cfg.forceScalar = true;
             }
+            else if(arg == "--shared-input")
+            {
+                cfg.sharedInput = true;
+            }
             else if(arg == "--prefer-packed")
             {
                 cfg.preferPacked = true;
@@ -255,6 +276,16 @@ namespace
             else if(arg == "--no-verify")
             {
                 cfg.verifyMode = 0;
+            }
+            else if(parseIntArg(arg, "--tree-fuse-height=", value))
+            {
+                if(value > blake3_bench::BLAKE3_MAX_TREE_FUSE_HEIGHT)
+                {
+                    std::cerr << "Invalid --tree-fuse-height=" << value << " (max "
+                              << blake3_bench::BLAKE3_MAX_TREE_FUSE_HEIGHT << ")\n";
+                    return false;
+                }
+                cfg.treeFuseHeightOverride = static_cast<int>(value);
             }
             else if(parseIntArg(arg, "--message-size=", value))
             {
@@ -322,12 +353,31 @@ namespace
                 }
                 cfg.frameExtentOverride = static_cast<std::uint32_t>(value);
             }
+            else if(parseIntArg(arg, "--pack-budget=", value))
+            {
+                if(value == 0ull || value > 64ull || (value & (value - 1ull)) != 0ull)
+                {
+                    std::cerr << "Invalid --pack-budget=" << value
+                              << " (expected power of two in 1..64 u32 elements)\n";
+                    return false;
+                }
+                cfg.packBudgetOverride = static_cast<std::uint32_t>(value);
+            }
             else if(arg.rfind("--require-backend=", 0) == 0)
             {
                 cfg.requireBackend = arg.substr(std::string("--require-backend=").size());
                 if(cfg.requireBackend.empty())
                 {
                     std::cerr << "Invalid empty --require-backend=<name>\n";
+                    return false;
+                }
+            }
+            else if(arg.rfind("--backend=", 0) == 0)
+            {
+                cfg.backendFilter = arg.substr(std::string("--backend=").size());
+                if(cfg.backendFilter.empty())
+                {
+                    std::cerr << "Invalid empty --backend=<name>\n";
                     return false;
                 }
             }
@@ -368,14 +418,17 @@ namespace
 
     struct PlanLevel
     {
+        std::uint32_t height;
         std::uint32_t offset; // offset into plan data in uint32 elements
         std::uint32_t count; // number of operations at this level
+        std::uint32_t baseId; // first node id assigned to this height level
     };
 
     struct TreePlanHost
     {
         std::uint32_t chunksPerMsg = 1u;
         std::uint32_t nodeCount = 1u;
+        std::uint32_t maxHeight = 0u;
         std::vector<PlanLevel> levels;
         std::vector<std::uint32_t> data; // 4 uint32 per operation: left, right, out, isRoot
     };
@@ -411,25 +464,73 @@ namespace
             return out;
         };
 
-        std::uint32_t const root = build(build, 0u, chunksPerMsg);
+        std::uint32_t const rootTemp = build(build, 0u, chunksPerMsg);
 
+        // Reassign internal node ids level-by-level (leaves keep 0..C-1). For power-of-two
+        // chunk counts this makes nodes at height h contiguous in left-to-right order, which
+        // lets the fused subtree kernel write its roots at a deterministic id.
+        std::vector<std::uint32_t> newId(plan.nodeCount, 0u);
+        for(std::uint32_t i = 0u; i < chunksPerMsg; ++i)
+            newId[i] = i;
+        std::uint32_t nextId = chunksPerMsg;
         for(std::size_t h = 1u; h < opsByHeight.size(); ++h)
         {
             if(opsByHeight[h].empty())
                 continue;
             PlanLevel level;
+            level.height = static_cast<std::uint32_t>(h);
             level.offset = static_cast<std::uint32_t>(plan.data.size());
             level.count = static_cast<std::uint32_t>(opsByHeight[h].size());
+            level.baseId = nextId;
+            for(auto const& op : opsByHeight[h])
+                newId[op[2]] = nextId++;
             for(auto const& op : opsByHeight[h])
             {
-                plan.data.push_back(op[0]);
-                plan.data.push_back(op[1]);
-                plan.data.push_back(op[2]);
-                plan.data.push_back(op[2] == root ? 1u : 0u);
+                plan.data.push_back(newId[op[0]]);
+                plan.data.push_back(newId[op[1]]);
+                plan.data.push_back(newId[op[2]]);
+                plan.data.push_back(op[2] == rootTemp ? 1u : 0u);
             }
             plan.levels.push_back(level);
+            plan.maxHeight = static_cast<std::uint32_t>(h);
         }
         return plan;
+    }
+
+    /// Number of logical CPUs available to this process, capped by OMP_NUM_THREADS.
+    /// SMT siblings help hide DRAM latency for the 16-stream SIMD loader, so the default
+    /// CPU grid uses all allowed logical CPUs rather than only physical cores.
+    std::uint32_t detectCpuThreadCount()
+    {
+        static std::uint32_t cached = []() -> std::uint32_t
+        {
+            std::uint32_t available = 0u;
+#if defined(__linux__)
+            cpu_set_t allowedSet;
+            if(sched_getaffinity(0, sizeof(allowedSet), &allowedSet) == 0)
+                available = static_cast<std::uint32_t>(CPU_COUNT(&allowedSet));
+#endif
+            if(available == 0u)
+            {
+                available = std::thread::hardware_concurrency();
+                if(available == 0u)
+                    available = 1u;
+            }
+            if(char const* env = std::getenv("OMP_NUM_THREADS"))
+            {
+                try
+                {
+                    long const requested = std::stol(env);
+                    if(requested > 0 && static_cast<std::uint64_t>(requested) < available)
+                        available = static_cast<std::uint32_t>(requested);
+                }
+                catch(...)
+                {
+                }
+            }
+            return available;
+        }();
+        return cached;
     }
 
     struct FrameShape
@@ -452,21 +553,22 @@ namespace
         std::uint64_t jobs,
         auto const& dev,
         Config const& cfg,
-        bool forceScalar,
+        std::uint32_t elementsPerFnCall,
         bool preferPacked)
     {
         using namespace alpaka;
-        using ApiType = ALPAKA_TYPEOF(dev.getApi());
         using KindType = ALPAKA_TYPEOF(dev.getDeviceKind());
         bool const cpuKind = std::same_as<KindType, alpaka::deviceKind::Cpu>
                              || std::same_as<KindType, alpaka::deviceKind::NumaCpu>;
-        std::uint32_t const eps = forceScalar ? 1u : getNumElemPerThread<std::uint32_t>(ApiType{}, KindType{});
+        bool const amdKind = std::same_as<KindType, alpaka::deviceKind::AmdGpu>;
+        bool const nvidiaKind = std::same_as<KindType, alpaka::deviceKind::NvidiaGpu>;
+        std::uint32_t const eps = std::max<std::uint32_t>(1u, elementsPerFnCall);
         auto const props = dev.getDeviceProperties();
         std::uint32_t const maxPackedThreads = jobs >= eps ? static_cast<std::uint32_t>(jobs / eps) : 0u;
 
         if constexpr(cpuKind)
         {
-            std::uint32_t const cores = props.multiProcessorCount ? props.multiProcessorCount : 1u;
+            std::uint32_t const cores = detectCpuThreadCount();
             std::uint32_t blocks;
             if(cfg.blocksOverride)
                 blocks = cfg.blocksOverride;
@@ -493,7 +595,7 @@ namespace
         else
         {
             std::uint32_t maxThreads = props.maxThreadsPerBlock ? props.maxThreadsPerBlock : 256u;
-            maxThreads = std::min<std::uint32_t>(maxThreads, 512u);
+            maxThreads = std::min<std::uint32_t>(maxThreads, 256u);
             std::uint32_t pow2Max = 1u;
             while((pow2Max << 1u) <= maxThreads)
                 pow2Max <<= 1u;
@@ -504,45 +606,62 @@ namespace
                 std::min<std::uint32_t>(props.warpSize ? props.warpSize : 1u, maxThreads));
             std::uint32_t const mps = props.multiProcessorCount ? props.multiProcessorCount : 1u;
 
-            bool const packedRequested = preferPacked || cfg.preferPacked;
-            if(packedRequested && (cfg.blocksOverride || cfg.frameExtentOverride || maxPackedThreads > 0u))
+            // One work item is a full SimdAlgo function call (simdWidth * packsPerCall
+            // elements). Spread small grids across all SMs even with sub-warp blocks, and grow
+            // to multi-warp blocks once the grid has enough work to fill every SM.
+            std::uint64_t desiredWorkers = std::max<std::uint64_t>(
+                1ull,
+                static_cast<std::uint64_t>(jobs) / static_cast<std::uint64_t>(eps));
+            std::uint32_t forcedThreads = 0u;
+            if constexpr(amdKind)
             {
-                std::uint32_t threads;
-                if(cfg.frameExtentOverride)
-                    threads = std::min(maxThreads, cfg.frameExtentOverride);
-                else if(maxPackedThreads > 0u && maxPackedThreads < warp)
-                    threads = maxPackedThreads;
-                else
-                    threads = warp;
-                if(threads == 0u)
-                    threads = 1u;
-
-                std::uint32_t blocks;
-                if(cfg.blocksOverride)
-                    blocks = cfg.blocksOverride;
-                else if(maxPackedThreads == 0u)
-                    blocks = 1u;
-                else
-                    blocks = std::max<std::uint32_t>(1u, maxPackedThreads / threads);
-                return {blocks, threads};
+                // Shared AMD GPU schedules best with bounded persistent-style grids:
+                // large grids use fewer workers, mid grids use larger blocks.
+                if(jobs >= 131072ull)
+                {
+                    desiredWorkers = std::min<std::uint64_t>(desiredWorkers, 8192ull);
+                    forcedThreads = maxThreads;
+                }
+                else if(jobs >= 16384ull)
+                {
+                    desiredWorkers = std::min<std::uint64_t>(desiredWorkers, 32768ull);
+                    forcedThreads = maxThreads;
+                }
             }
-
-            // Occupancy-oriented default: target enough warps/blocks to fill every SM instead of
-            // capping the grid at the packed SIMD worker count. If grid workers exceed the packed
-            // worker count SimdAlgo uses its scalar remainder path; stats/reporting makes that
-            // explicit, and --prefer-packed/--frame-extent keep the packed path available.
-            std::uint64_t const targetBlocks = static_cast<std::uint64_t>(mps) * 8ull;
-            std::uint64_t const targetWorkers = targetBlocks * static_cast<std::uint64_t>(warp);
-            std::uint64_t const desiredWorkers
-                = std::min<std::uint64_t>(std::max<std::uint64_t>(jobs, 1ull), targetWorkers);
-
+            else if constexpr(nvidiaKind)
+            {
+                if(mps < 70u)
+                {
+                    // Low-SM NVIDIA device (A30): scalar W=1 with a 32k-worker capped grid
+                    // and a wider block for tiny grids avoids mid-size and large-grid regressions.
+                    if(jobs >= 16384ull)
+                    {
+                        desiredWorkers = std::min<std::uint64_t>(desiredWorkers, 32768ull);
+                        forcedThreads = warp;
+                    }
+                    else if(jobs > 0ull && jobs <= static_cast<std::uint64_t>(mps) * 64ull)
+                        forcedThreads = std::min<std::uint32_t>(maxThreads, 64u);
+                }
+            }
             std::uint32_t threads;
             if(cfg.frameExtentOverride)
                 threads = std::min(maxThreads, cfg.frameExtentOverride);
+            else if(forcedThreads != 0u && desiredWorkers >= forcedThreads)
+                threads = std::min(maxThreads, forcedThreads);
             else if(desiredWorkers < warp)
                 threads = static_cast<std::uint32_t>(desiredWorkers);
             else
-                threads = warp;
+            {
+                // Keep at least ~8 blocks per SM so tail waves stay balanced, while still
+                // growing block size to multi-warp blocks for large grids.
+                std::uint64_t const balanceThreads
+                    = std::max<std::uint64_t>(1ull, desiredWorkers / (mps * 8ull));
+                std::uint32_t want = warp;
+                while(want < maxThreads
+                      && static_cast<std::uint64_t>(want << 1u) <= balanceThreads)
+                    want <<= 1u;
+                threads = std::min(maxThreads, want);
+            }
             if(threads == 0u)
                 threads = 1u;
 
@@ -551,7 +670,9 @@ namespace
                 blocks = cfg.blocksOverride;
             else
             {
-                std::uint64_t const b = (desiredWorkers + threads - 1ull) / threads;
+                // Floor keeps grid workers <= desired function calls; SimdAlgo packed mode
+                // otherwise falls into its scalar remainder loop when workers exceed packs.
+                std::uint64_t const b = std::max<std::uint64_t>(1ull, desiredWorkers / threads);
                 blocks = static_cast<std::uint32_t>(std::min<std::uint64_t>(b, std::numeric_limits<std::uint32_t>::max()));
             }
             if(blocks == 0u)
@@ -564,31 +685,77 @@ namespace
         std::uint64_t jobs,
         FrameShape const& shape,
         auto const& dev,
-        bool forceScalar)
+        std::uint32_t concurrencyBytes)
     {
         using namespace alpaka;
         using ApiType = ALPAKA_TYPEOF(dev.getApi());
         using KindType = ALPAKA_TYPEOF(dev.getDeviceKind());
         std::uint32_t const archWidth = getArchSimdWidth<std::uint32_t>(ApiType{}, KindType{});
-        std::uint32_t const eps = forceScalar ? 1u : getNumElemPerThread<std::uint32_t>(ApiType{}, KindType{});
-        std::uint32_t const simdWidth = forceScalar ? 1u : std::max<std::uint32_t>(1u, archWidth);
-        std::uint32_t const epw = forceScalar ? 1u : eps;
-        std::uint32_t const packsPerCall = std::max<std::uint32_t>(1u, epw / simdWidth);
+        std::uint32_t const cachelineBytes = getCachelineSize(ApiType{}, KindType{});
+        blake3_bench::Blake3SimdPackConfig const cfg
+            = blake3_bench::blake3SimdPackConfig(archWidth, cachelineBytes, concurrencyBytes);
+        std::uint32_t const simdWidth = cfg.simdWidth;
+        std::uint32_t const packsPerCall = cfg.packsPerCall;
+        std::uint64_t const elementsPerFnCall
+            = static_cast<std::uint64_t>(simdWidth) * static_cast<std::uint64_t>(packsPerCall);
         std::uint64_t const gridWorkers
             = static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, shape.blocks))
               * static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, shape.threads));
-        std::uint64_t const loops = (jobs / static_cast<std::uint64_t>(epw)) / gridWorkers;
-        std::uint64_t packedJobs = loops * static_cast<std::uint64_t>(epw) * gridWorkers;
-        if(packedJobs > jobs)
-            packedJobs = jobs;
         KernelStats st;
         st.simdWidth = simdWidth;
         st.packsPerCall = packsPerCall;
         st.gridWorkers = gridWorkers;
-        st.simdJobs = simdWidth > 1u ? packedJobs : 0ull;
-        st.scalarJobs = jobs - st.simdJobs;
-        st.simdPackLoopRan = (simdWidth > 1u && loops > 0ull && packedJobs > 0ull);
+        if(simdWidth > 1u && jobs > 0ull && jobs % static_cast<std::uint64_t>(simdWidth) == 0ull)
+        {
+            // Pack-aligned job counts are padded to whole worker rounds and padded packs return
+            // early, so every job executes through the packed SIMD loop.
+            st.simdJobs = jobs;
+            st.scalarJobs = 0ull;
+            st.simdPackLoopRan = true;
+        }
+        else
+        {
+            std::uint64_t const loops = (jobs / elementsPerFnCall) / gridWorkers;
+            std::uint64_t packedJobs = loops * elementsPerFnCall * gridWorkers;
+            if(packedJobs > jobs)
+                packedJobs = jobs;
+            st.simdJobs = simdWidth > 1u ? packedJobs : 0ull;
+            st.scalarJobs = jobs - st.simdJobs;
+            st.simdPackLoopRan = (simdWidth > 1u && loops > 0ull && packedJobs > 0ull);
+        }
         return st;
+    }
+
+    bool isPowerOfTwo32(std::uint32_t v)
+    {
+        return v != 0u && (v & (v - 1u)) == 0u;
+    }
+
+    std::uint32_t chooseTreeFuseHeight(
+        TreePlanHost const& plan,
+        std::uint32_t chunksPerMsg,
+        std::uint32_t numMessages,
+        auto const& dev,
+        Config const& cfg)
+    {
+        alpaka::unused(plan, numMessages, dev);
+        if(chunksPerMsg < 2u || !isPowerOfTwo32(chunksPerMsg))
+            return 0u;
+        std::uint32_t const logC = static_cast<std::uint32_t>(std::bit_width(chunksPerMsg) - 1u);
+        std::uint32_t const maxAllowed
+            = std::min<std::uint32_t>(logC, blake3_bench::BLAKE3_MAX_TREE_FUSE_HEIGHT);
+        if(cfg.treeFuseHeightOverride == 0)
+            return 0u;
+        if(cfg.treeFuseHeightOverride > 0)
+            return std::min<std::uint32_t>(
+                static_cast<std::uint32_t>(cfg.treeFuseHeightOverride),
+                maxAllowed);
+        // CPU: subtree fusion cuts global-node traffic and kernel/barrier overhead (5-19%
+        // measured). GPU: level launches queue efficiently and per-thread fused subtrees
+        // were slightly slower, so keep fusion as a tuned override there.
+        bool const cpuDevice = std::same_as<ALPAKA_TYPEOF(dev.getDeviceKind()), alpaka::deviceKind::Cpu>
+                               || std::same_as<ALPAKA_TYPEOF(dev.getDeviceKind()), alpaka::deviceKind::NumaCpu>;
+        return cpuDevice ? maxAllowed : 0u;
     }
 
     template<typename T_Exec>
@@ -599,25 +766,31 @@ namespace
             alpaka::Vec<std::uint32_t, 1u>,
             T_Exec>;
         FrameType frame;
+        std::uint32_t height;
         std::uint32_t jobs;
         std::uint32_t opsInLevel;
         std::uint32_t planOffset;
         FrameShape shape;
         KernelStats stats;
+        std::uint32_t concurrencyBytes;
 
         PreparedLevel(
             FrameType const& f,
+            std::uint32_t h,
             std::uint32_t j,
             std::uint32_t o,
             std::uint32_t p,
             FrameShape const& s,
-            KernelStats const& st)
+            KernelStats const& st,
+            std::uint32_t cb)
             : frame{f}
+            , height{h}
             , jobs{j}
             , opsInLevel{o}
             , planOffset{p}
             , shape{s}
             , stats{st}
+            , concurrencyBytes{cb}
         {
         }
     };
@@ -638,7 +811,20 @@ namespace
         std::uint32_t nodeCount;
         std::uint32_t numMessages;
         std::uint64_t msgSize;
-        bool forceScalar;
+        bool forceScalarRequested;
+        std::uint32_t chunkConcurrencyBytes;
+        bool chunkUniform;
+        bool sharedInput;
+        bool useFusedTree;
+        FrameType fusedFrame;
+        FrameShape fusedShape;
+        KernelStats fusedStats;
+        std::uint32_t fusedConcurrencyBytes;
+        std::uint32_t fuseHeight;
+        std::uint32_t fuseJobs;
+        std::uint32_t fuseLevelBaseId;
+        std::uint32_t fuseGroupsPerMsg;
+        bool fuseIsRoot;
 
         PreparedLaunch(
             FrameType const& cf,
@@ -649,7 +835,20 @@ namespace
             std::uint32_t nc,
             std::uint32_t nm,
             std::uint64_t ms,
-            bool fs)
+            bool fsr,
+            std::uint32_t ccb,
+            bool cu,
+            bool si,
+            bool uft,
+            FrameType const& ff,
+            FrameShape const& fs,
+            KernelStats const& fst,
+            std::uint32_t fcb,
+            std::uint32_t fh,
+            std::uint32_t fj,
+            std::uint32_t flb,
+            std::uint32_t fgm,
+            bool fir)
             : chunkFrame{cf}
             , chunkShape{cs}
             , chunkStats{cst}
@@ -658,7 +857,20 @@ namespace
             , nodeCount{nc}
             , numMessages{nm}
             , msgSize{ms}
-            , forceScalar{fs}
+            , forceScalarRequested{fsr}
+            , chunkConcurrencyBytes{ccb}
+            , chunkUniform{cu}
+            , sharedInput{si}
+            , useFusedTree{uft}
+            , fusedFrame{ff}
+            , fusedShape{fs}
+            , fusedStats{fst}
+            , fusedConcurrencyBytes{fcb}
+            , fuseHeight{fh}
+            , fuseJobs{fj}
+            , fuseLevelBaseId{flb}
+            , fuseGroupsPerMsg{fgm}
+            , fuseIsRoot{fir}
         {
         }
     };
@@ -679,6 +891,15 @@ namespace
     {
         using ExecType = std::decay_t<T_Exec>;
         using FrameType = typename PreparedLaunch<ExecType>::FrameType;
+        using ApiType = ALPAKA_TYPEOF(dev.getApi());
+        using KindType = ALPAKA_TYPEOF(dev.getDeviceKind());
+        std::uint32_t const archWidth = std::max<std::uint32_t>(
+            1u,
+            alpaka::getArchSimdWidth<std::uint32_t>(ApiType{}, KindType{}));
+        std::uint32_t const cachelineBytes
+            = alpaka::getCachelineSize(ApiType{}, KindType{});
+        bool const cpuKind = std::same_as<KindType, alpaka::deviceKind::Cpu>
+                             || std::same_as<KindType, alpaka::deviceKind::NumaCpu>;
         auto makeFrame = [&](FrameShape const& shape)
         {
             return FrameType{
@@ -686,36 +907,156 @@ namespace
                 alpaka::Vec<std::uint32_t, 1u>{shape.threads},
                 exec};
         };
+        struct Decision
+        {
+            FrameShape shape;
+            KernelStats stats;
+            std::uint32_t concurrencyBytes;
+        };
+        auto chooseKernel = [&](std::uint64_t jobs, bool requestedScalar) -> Decision
+        {
+            std::uint32_t concurrencyBytes = 4u;
+            if(!requestedScalar)
+            {
+                if(cfg.packBudgetOverride != 0u)
+                    concurrencyBytes = cfg.packBudgetOverride * static_cast<std::uint32_t>(sizeof(std::uint32_t));
+                else if(cpuKind)
+                    concurrencyBytes = archWidth * static_cast<std::uint32_t>(sizeof(std::uint32_t));
+                else if(preferPacked)
+                    concurrencyBytes = archWidth * static_cast<std::uint32_t>(sizeof(std::uint32_t));
+                else
+                {
+                    // Packed W=2 wins on large grids for mid-SM devices (V100 mps80,
+                    // gfx1100 mps96) and loses on H100 (mps132) and A30 (mps56), where
+                    // the 48-register scalar kernel fills occupancy better.
+                    auto const props = dev.getDeviceProperties();
+                    std::uint64_t const mps = props.multiProcessorCount ? props.multiProcessorCount : 1u;
+                    bool const packedDevice
+                        = std::same_as<KindType, alpaka::deviceKind::AmdGpu>
+                          || (std::same_as<KindType, alpaka::deviceKind::NvidiaGpu>
+                              && mps >= 70u && mps < 100u);
+                    if(packedDevice && jobs >= mps * 2560ull)
+                        concurrencyBytes = 8u;
+                    else
+                        concurrencyBytes = 4u;
+                }
+            }
+            blake3_bench::Blake3SimdPackConfig const simdCfg
+                = blake3_bench::blake3SimdPackConfig(archWidth, cachelineBytes, concurrencyBytes);
+            std::uint32_t const elementsPerFnCall = std::max<std::uint32_t>(
+                1u,
+                simdCfg.simdWidth * simdCfg.packsPerCall);
+            FrameShape const shape = chooseFrameShape(jobs, dev, cfg, elementsPerFnCall, preferPacked);
+            return {shape, computeKernelStats(jobs, shape, dev, concurrencyBytes), concurrencyBytes};
+        };
 
-        FrameShape const chunkShape = chooseFrameShape(totalChunks, dev, cfg, forceScalar, preferPacked);
-        KernelStats const chunkStats = computeKernelStats(totalChunks, chunkShape, dev, forceScalar);
+        Decision const chunkDecision = chooseKernel(totalChunks, forceScalar);
+        std::uint32_t const fuseHeight = chooseTreeFuseHeight(
+            plan,
+            chunksPerMsg,
+            numMessages,
+            dev,
+            cfg);
+        bool const useFusedTree = fuseHeight > 0u;
+        std::uint32_t fuseJobs = 0u;
+        std::uint32_t fuseLevelBaseId = 0u;
+        std::uint32_t fuseGroupsPerMsg = 0u;
+        bool fuseIsRoot = false;
+        FrameShape fusedShape{1u, 1u};
+        KernelStats fusedStats{};
+        std::uint32_t fusedConcurrencyBytes = 4u;
+        if(useFusedTree)
+        {
+            fuseGroupsPerMsg = chunksPerMsg >> fuseHeight;
+            std::uint64_t const fuseJobs64
+                = static_cast<std::uint64_t>(numMessages) * fuseGroupsPerMsg;
+            if(fuseJobs64 > std::numeric_limits<std::uint32_t>::max())
+                throw std::runtime_error("Fused tree job count exceeds 32-bit range");
+            fuseJobs = static_cast<std::uint32_t>(fuseJobs64);
+            fuseIsRoot = fuseHeight == plan.maxHeight;
+            for(auto const& level : plan.levels)
+            {
+                if(level.height == fuseHeight)
+                {
+                    fuseLevelBaseId = level.baseId;
+                    break;
+                }
+            }
+            Decision const fd = chooseKernel(fuseJobs, forceScalar);
+            fusedShape = fd.shape;
+            fusedStats = fd.stats;
+            fusedConcurrencyBytes = fd.concurrencyBytes;
+        }
+
         PreparedLaunch<ExecType> prepared{
-            makeFrame(chunkShape),
-            chunkShape,
-            chunkStats,
+            makeFrame(chunkDecision.shape),
+            chunkDecision.shape,
+            chunkDecision.stats,
             totalChunks,
             chunksPerMsg,
             nodeCount,
             numMessages,
             msgSize,
-            forceScalar};
+            forceScalar,
+            chunkDecision.concurrencyBytes,
+            (chunksPerMsg == 1u) || ((msgSize % 1024ull) == 0ull),
+            cfg.sharedInput,
+            useFusedTree,
+            makeFrame(fusedShape),
+            fusedShape,
+            fusedStats,
+            fusedConcurrencyBytes,
+            fuseHeight,
+            fuseJobs,
+            fuseLevelBaseId,
+            fuseGroupsPerMsg,
+            fuseIsRoot};
         for(auto const& level : plan.levels)
         {
             std::uint64_t const jobs64 = static_cast<std::uint64_t>(numMessages) * level.count;
             if(jobs64 > std::numeric_limits<std::uint32_t>::max())
                 throw std::runtime_error("Tree merge level job count exceeds 32-bit range");
             std::uint32_t const jobs = static_cast<std::uint32_t>(jobs64);
-            FrameShape const shape = chooseFrameShape(jobs, dev, cfg, forceScalar, preferPacked);
-            KernelStats const stats = computeKernelStats(jobs, shape, dev, forceScalar);
+            Decision const d = chooseKernel(jobs, forceScalar);
             prepared.levels.emplace_back(
-                makeFrame(shape),
+                makeFrame(d.shape),
+                level.height,
                 jobs,
                 level.count,
                 level.offset,
-                shape,
-                stats);
+                d.shape,
+                d.stats,
+                d.concurrencyBytes);
         }
         return prepared;
+    }
+
+    template<bool T_Gpu, typename T_Fn>
+    void dispatchConcurrency(std::uint32_t concurrencyBytes, T_Fn&& fn)
+    {
+        if constexpr(T_Gpu)
+        {
+            switch(concurrencyBytes)
+            {
+            case 4u: fn(std::integral_constant<std::uint32_t, 4u>{}); return;
+            case 8u: fn(std::integral_constant<std::uint32_t, 8u>{}); return;
+            case 16u: fn(std::integral_constant<std::uint32_t, 16u>{}); return;
+            default: break;
+            }
+            throw std::runtime_error("Unsupported GPU SimdAlgo concurrency budget: " + std::to_string(concurrencyBytes));
+        }
+        else
+        {
+            switch(concurrencyBytes)
+            {
+            case 4u: fn(std::integral_constant<std::uint32_t, 4u>{}); return;
+            case 16u: fn(std::integral_constant<std::uint32_t, 16u>{}); return;
+            case 32u: fn(std::integral_constant<std::uint32_t, 32u>{}); return;
+            case 64u: fn(std::integral_constant<std::uint32_t, 64u>{}); return;
+            default: break;
+            }
+            throw std::runtime_error("Unsupported CPU SimdAlgo concurrency budget: " + std::to_string(concurrencyBytes));
+        }
     }
 
     template<typename T_Exec>
@@ -729,35 +1070,83 @@ namespace
         std::uint64_t inputByteOffset)
     {
         using namespace alpaka;
+        constexpr bool gpuExec = std::is_same_v<T_Exec, alpaka::exec::GpuCuda>
+                                 || std::is_same_v<T_Exec, alpaka::exec::GpuHip>;
         bool const rootChunk = launch.chunksPerMsg == 1u;
-        queue.enqueue(
-            launch.chunkFrame,
-            KernelBundle{
-                blake3_bench::ChunkHashKernel{},
-                input,
-                nodeOut,
-                hashOut,
-                inputByteOffset,
-                launch.totalChunks,
-                launch.chunksPerMsg,
-                launch.msgSize,
-                launch.nodeCount,
-                rootChunk,
-                launch.forceScalar});
+        dispatchConcurrency<gpuExec>(
+            launch.chunkConcurrencyBytes,
+            [&](auto budgetTag)
+            {
+                constexpr std::uint32_t concurrencyBytes = ALPAKA_TYPEOF(budgetTag)::value;
+                auto enqueueChunk = [&](auto uniformTag)
+                {
+                    constexpr bool uniformKernel = ALPAKA_TYPEOF(uniformTag)::value;
+                    queue.enqueue(
+                        launch.chunkFrame,
+                        KernelBundle{
+                            blake3_bench::ChunkHashKernel<concurrencyBytes, uniformKernel>{},
+                            input,
+                            nodeOut,
+                            hashOut,
+                            inputByteOffset,
+                            launch.totalChunks,
+                            launch.chunksPerMsg,
+                            launch.msgSize,
+                            launch.nodeCount,
+                            rootChunk,
+                            static_cast<std::uint32_t>(launch.chunkStats.gridWorkers),
+                            launch.sharedInput});
+                };
+                if(launch.chunkUniform)
+                    enqueueChunk(std::true_type{});
+                else
+                    enqueueChunk(std::false_type{});
+            });
+        if(launch.useFusedTree)
+        {
+            dispatchConcurrency<gpuExec>(
+                launch.fusedConcurrencyBytes,
+                [&](auto budgetTag)
+                {
+                    constexpr std::uint32_t concurrencyBytes = ALPAKA_TYPEOF(budgetTag)::value;
+                    queue.enqueue(
+                        launch.fusedFrame,
+                        KernelBundle{
+                            blake3_bench::SubtreeMergeKernel<concurrencyBytes>{},
+                            nodeOut,
+                            hashOut,
+                            launch.fuseJobs,
+                            launch.chunksPerMsg,
+                            launch.nodeCount,
+                            launch.fuseHeight,
+                            launch.fuseLevelBaseId,
+                            launch.fuseGroupsPerMsg,
+                            launch.fuseIsRoot,
+                            static_cast<std::uint32_t>(launch.fusedStats.gridWorkers)});
+                });
+        }
         for(auto const& level : launch.levels)
         {
-            queue.enqueue(
-                level.frame,
-                KernelBundle{
-                    blake3_bench::TreeMergeKernel{},
-                    planDev,
-                    nodeOut,
-                    hashOut,
-                    level.jobs,
-                    level.opsInLevel,
-                    level.planOffset,
-                    launch.nodeCount,
-                    launch.forceScalar});
+            if(launch.useFusedTree && level.height <= launch.fuseHeight)
+                continue;
+            dispatchConcurrency<gpuExec>(
+                level.concurrencyBytes,
+                [&](auto budgetTag)
+                {
+                    constexpr std::uint32_t concurrencyBytes = ALPAKA_TYPEOF(budgetTag)::value;
+                    queue.enqueue(
+                        level.frame,
+                        KernelBundle{
+                            blake3_bench::TreeMergeKernel<concurrencyBytes>{},
+                            planDev,
+                            nodeOut,
+                            hashOut,
+                            level.jobs,
+                            level.opsInLevel,
+                            level.planOffset,
+                            launch.nodeCount,
+                            static_cast<std::uint32_t>(level.stats.gridWorkers)});
+                });
         }
     }
 
@@ -845,9 +1234,10 @@ namespace
         using namespace blake3_bench;
         using ApiType = ALPAKA_TYPEOF(dev.getApi());
         using KindType = ALPAKA_TYPEOF(dev.getDeviceKind());
-        std::uint32_t const eps = getNumElemPerThread<std::uint32_t>(ApiType{}, KindType{});
-        std::uint32_t const archWidth = getArchSimdWidth<std::uint32_t>(ApiType{}, KindType{});
-        std::uint32_t valMessages = std::max<std::uint32_t>(67u, eps + 1u);
+        std::uint32_t const archWidth = std::max<std::uint32_t>(
+            1u,
+            getArchSimdWidth<std::uint32_t>(ApiType{}, KindType{}));
+        std::uint32_t valMessages = std::max<std::uint32_t>(67u, archWidth + 1u);
         if((valMessages % 2u) == 0u)
             ++valMessages;
 
@@ -952,13 +1342,18 @@ namespace
             std::uint64_t autoLevelScalar = 0ull;
             for(auto const& level : autoLaunch.levels)
             {
+                if(autoLaunch.useFusedTree && level.height <= autoLaunch.fuseHeight)
+                    continue;
                 addStats(level.stats, autoLevelSimd, autoLevelScalar);
             }
-            autoSimdJobsTotal += autoChunkSimd + autoLevelSimd;
-            autoScalarJobsTotal += autoChunkScalar + autoLevelScalar;
+            std::uint64_t autoFusedSimd = autoLaunch.useFusedTree ? autoLaunch.fusedStats.simdJobs : 0ull;
+            std::uint64_t autoFusedScalar = autoLaunch.useFusedTree ? autoLaunch.fusedStats.scalarJobs : 0ull;
+            autoSimdJobsTotal += autoChunkSimd + autoLevelSimd + autoFusedSimd;
+            autoScalarJobsTotal += autoChunkScalar + autoLevelScalar + autoFusedScalar;
 
             // Verify that an expected width>1 SIMD path actually executes the packed loop.
-            if(archWidth > 1u)
+            bool const expectPackedPath = archWidth > 1u && cfg.packBudgetOverride != 1u;
+            if(expectPackedPath)
             {
                 auto checkExpectedPack = [&](char const* name, KernelStats const& st, std::uint64_t jobs)
                 {
@@ -975,17 +1370,38 @@ namespace
                               << " scalarJobs=" << st.scalarJobs << "\n";
                 };
                 checkExpectedPack("chunk", autoLaunch.chunkStats, totalChunks);
+                if(autoLaunch.useFusedTree)
+                    checkExpectedPack("fused-tree", autoLaunch.fusedStats, autoLaunch.fuseJobs);
                 for(std::size_t li = 0; li < autoLaunch.levels.size(); ++li)
                 {
+                    if(autoLaunch.useFusedTree && autoLaunch.levels[li].height <= autoLaunch.fuseHeight)
+                        continue;
                     std::string const name = "tree-level-" + std::to_string(li);
                     checkExpectedPack(name.c_str(), autoLaunch.levels[li].stats, autoLaunch.levels[li].jobs);
                 }
             }
 
             std::cout << "  len=" << len << " chunks=" << chunksPerMsg << " auto[chunk simd="
-                      << autoChunkSimd << " rem=" << autoChunkScalar << "; levels simd=" << autoLevelSimd
-                      << " rem=" << autoLevelScalar << "] scalar-path jobs="
+                      << autoChunkSimd << " rem=" << autoChunkScalar << "; fused simd=" << autoFusedSimd
+                      << " rem=" << autoFusedScalar << "; levels simd=" << autoLevelSimd << " rem="
+                      << autoLevelScalar << "] scalar-path jobs="
                       << (scalarLaunch.chunkStats.scalarJobs) << "\n";
+
+            // Build expected node-slot mask: when fused tree merging skips the lower levels, their
+            // intermediate node slots intentionally remain untouched (poison).
+            std::vector<bool> expectedNode(nodeCount, false);
+            if(chunksPerMsg > 1u)
+            {
+                for(std::uint32_t leaf = 0u; leaf < chunksPerMsg; ++leaf)
+                    expectedNode[leaf] = true;
+                for(auto const& level : plan.levels)
+                {
+                    if(autoLaunch.useFusedTree && level.height < autoLaunch.fuseHeight)
+                        continue;
+                    for(std::uint32_t n = 0u; n < level.count; ++n)
+                        expectedNode[level.baseId + n] = true;
+                }
+            }
 
             for(std::uint32_t offset : {0u, 1u})
             {
@@ -1059,13 +1475,35 @@ namespace
                                       << " offset=" << offset
                                       << " forceScalar=" << (forceScalar ? "yes" : "no") << "\n";
                     }
-                    if(usedNodeWords > 0u && !wordsOverwritten(hNodePtr, usedNodeWords))
+                    if(usedNodeWords > 0u)
                     {
-                        ok = false;
-                        if(failures < 12u)
-                            std::cerr << "FAIL unwritten node word (poison sentinel) length=" << len
-                                      << " offset=" << offset
-                                      << " forceScalar=" << (forceScalar ? "yes" : "no") << "\n";
+                        bool nodesOk = true;
+                        for(std::uint32_t m = 0u; m < valMessages && nodesOk; ++m)
+                        {
+                            for(std::uint32_t node = 0u; node < nodeCount && nodesOk; ++node)
+                            {
+                                if(!expectedNode[node])
+                                    continue;
+                                std::size_t const base
+                                    = (static_cast<std::size_t>(m) * nodeCount + node) * 8u;
+                                for(std::uint32_t k = 0u; k < 8u; ++k)
+                                {
+                                    if(hNodePtr[base + k] == POISON_WORD)
+                                    {
+                                        nodesOk = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if(!nodesOk)
+                        {
+                            ok = false;
+                            if(failures < 12u)
+                                std::cerr << "FAIL unwritten node word (poison sentinel) length=" << len
+                                          << " offset=" << offset
+                                          << " forceScalar=" << (forceScalar ? "yes" : "no") << "\n";
+                        }
                     }
                     if(!digestMatches(hHashPtr, expectedHex))
                     {
@@ -1179,17 +1617,34 @@ namespace
         return nullptr;
     }
 
+    std::string modeLabelFor(KernelStats const& st, bool forceScalarRequested)
+    {
+        if(forceScalarRequested)
+            return "SCALAR (forced W=1)";
+        if(st.simdWidth > 1u && st.simdJobs > 0ull && st.scalarJobs == 0ull)
+            return "SIMD-PACK (W=" + std::to_string(st.simdWidth)
+                   + (st.packsPerCall > 1u ? "x" + std::to_string(st.packsPerCall) + " packs" : "")
+                   + ")";
+        if(st.simdWidth > 1u && st.simdJobs > 0ull)
+            return "MIXED SIMD-PACK+REMAINDER (W=" + std::to_string(st.simdWidth) + ")";
+        if(st.simdWidth > 1u)
+            return "SCALAR-REMAINDER (packed loop skipped, W=" + std::to_string(st.simdWidth) + ")";
+        return "SCALAR-W1 (configured/occupancy grid, W=1)";
+    }
+
     template<typename T_Launch>
     std::string describeMode(T_Launch const& launch)
     {
-        if(launch.forceScalar)
-            return "SCALAR (forced W=1)";
-        auto const& st = launch.chunkStats;
-        if(st.simdWidth > 1u && st.simdJobs > 0ull && st.scalarJobs == 0ull)
-            return "SIMD-PACK (W=" + std::to_string(st.simdWidth) + ")";
-        if(st.simdWidth > 1u && st.simdJobs > 0ull)
-            return "MIXED SIMD-PACK+REMAINDER (W=" + std::to_string(st.simdWidth) + ")";
-        return "SCALAR-REMAINDER (packed loop skipped)";
+        return modeLabelFor(launch.chunkStats, launch.forceScalarRequested);
+    }
+
+    template<typename T_Launch>
+    std::string describeFullMode(T_Launch const& launch)
+    {
+        std::string result = "chunk: " + describeMode(launch);
+        if(launch.useFusedTree)
+            result += ", tree: " + modeLabelFor(launch.fusedStats, launch.forceScalarRequested);
+        return result;
     }
 
     template<typename T_Launch>
@@ -1203,13 +1658,46 @@ namespace
                       << " simdPackLoop=" << (st.simdPackLoopRan ? "yes" : "no") << "\n";
         };
         printStats("chunk", launch.chunkStats, launch.totalChunks);
+        if(launch.useFusedTree)
+        {
+            printStats("fused-tree", launch.fusedStats, launch.fuseJobs);
+            if(verboseLevels)
+            {
+                std::cout << "    fusedTreeFrameSpec: " << launch.fusedFrame << " height="
+                          << launch.fuseHeight << " root=" << (launch.fuseIsRoot ? "yes" : "no")
+                          << "\n";
+            }
+        }
         if(verboseLevels)
         {
             for(std::size_t i = 0; i < launch.levels.size(); ++i)
             {
+                if(launch.useFusedTree && launch.levels[i].height <= launch.fuseHeight)
+                    continue;
                 std::string const name = "level" + std::to_string(i);
                 printStats(name.c_str(), launch.levels[i].stats, launch.levels[i].jobs);
             }
+        }
+    }
+
+    void fillDeterministicMessage(std::uint8_t* dst, std::uint64_t size)
+    {
+        constexpr std::size_t patternPeriod = 251u;
+        constexpr std::size_t patternChunkSize = patternPeriod * 4096u;
+        static std::vector<std::uint8_t> const pattern = []()
+        {
+            std::vector<std::uint8_t> p(patternChunkSize);
+            for(std::size_t i = 0u; i < p.size(); ++i)
+                p[i] = static_cast<std::uint8_t>(i % patternPeriod);
+            return p;
+        }();
+        std::uint64_t offset = 0ull;
+        while(offset < size)
+        {
+            std::size_t const n = static_cast<std::size_t>(
+                std::min<std::uint64_t>(patternChunkSize, size - offset));
+            std::memcpy(dst + offset, pattern.data(), n);
+            offset += n;
         }
     }
 
@@ -1231,6 +1719,21 @@ namespace
             return EXIT_FAILURE;
         }
         std::uint32_t const chunksPerMsg = sizeInfo.chunksPerMsg;
+        if(cfg.sharedInput)
+        {
+            using ApiType = ALPAKA_TYPEOF(dev.getApi());
+            using KindType = ALPAKA_TYPEOF(dev.getDeviceKind());
+            std::uint32_t const aliasWidth = std::max<std::uint32_t>(
+                1u,
+                alpaka::getArchSimdWidth<std::uint32_t>(ApiType{}, KindType{}));
+            bool const scalarRequested = cfg.packBudgetOverride == 1u || cfg.forceScalar;
+            if((cfg.messageSize % 1024ull) != 0ull
+               || (!scalarRequested && chunksPerMsg % aliasWidth != 0u))
+            {
+                std::cout << "  --shared-input requires uniform chunks and chunksPerMsg divisible by SIMD width\n";
+                return EXIT_FAILURE;
+            }
+        }
         std::uint32_t const nodeCount = sizeInfo.nodeCount;
         std::uint32_t const totalChunks = sizeInfo.totalChunks;
         std::size_t const inputBytes = sizeInfo.inputBytes;
@@ -1251,11 +1754,11 @@ namespace
         std::uint8_t* hInPtr = hInput.data();
         // Fill entire input (including inter-message padding) deterministically before writing data.
         std::fill(hInPtr, hInPtr + inputBytes, static_cast<std::uint8_t>(0x5Au));
-        for(std::uint32_t m = 0; m < cfg.numMessages; ++m)
+        std::uint32_t const distinctInputMessages = cfg.sharedInput ? 1u : cfg.numMessages;
+        for(std::uint32_t m = 0; m < distinctInputMessages; ++m)
         {
             std::uint64_t const msgBase = static_cast<std::uint64_t>(m) * chunksPerMsg * 1024ull;
-            for(std::uint64_t j = 0; j < cfg.messageSize; ++j)
-                hInPtr[msgBase + j] = static_cast<std::uint8_t>(j % 251u);
+            fillDeterministicMessage(hInPtr + msgBase, cfg.messageSize);
         }
         std::uint32_t* hPlanPtr = hPlan.data();
         for(std::size_t i = 0; i < plan.data.size(); ++i)
@@ -1280,9 +1783,13 @@ namespace
 
         std::cout << "  messageSize=" << cfg.messageSize << " bytes, numMessages=" << cfg.numMessages
                   << ", logicalBytes=" << sizeInfo.logicalBytes << "\n"
+                  << "  input mode: "
+                  << (cfg.sharedInput ? "shared-input (all logical messages read one message buffer)"
+                                      : "distinct-messages")
+                  << "\n"
                   << "  chunksPerMsg=" << chunksPerMsg << ", totalChunkJobs=" << totalChunks
                   << ", treeLevels=" << plan.levels.size() << "\n"
-                  << "  execution mode: " << describeMode(primary) << "\n"
+                  << "  execution mode: " << describeFullMode(primary) << "\n"
                   << "  chunkFrameSpec: " << primary.chunkFrame << "\n";
         printLaunchStats(primary, true);
 
@@ -1341,7 +1848,7 @@ namespace
         double const eGbps = es.median > 0.0
                                  ? (static_cast<double>(sizeInfo.logicalBytes) / es.median) * 1e-9
                                  : 0.0;
-        std::string const modeLabel = describeMode(primary);
+        std::string const modeLabel = describeFullMode(primary);
 
         std::cout << std::setprecision(6);
         std::cout << "  kernel-only [" << modeLabel << "]: median=" << ks.median * 1e3
@@ -1461,6 +1968,11 @@ auto main(int argc, char** argv) -> int
                                           + onHost::demangledName(exec);
                 auto devSelector = onHost::makeDeviceSelector(deviceSpec);
                 if(!devSelector.isAvailable())
+                {
+                    skippedBackends.push_back(label);
+                    return;
+                }
+                if(!cfg.backendFilter.empty() && label.find(cfg.backendFilter) == std::string::npos)
                 {
                     skippedBackends.push_back(label);
                     return;

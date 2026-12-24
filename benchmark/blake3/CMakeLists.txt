@@ -24,12 +24,35 @@ endif()
 add_executable(blake3_alpaka "src/main.cpp")
 target_include_directories(blake3_alpaka PRIVATE "src")
 target_link_libraries(blake3_alpaka PUBLIC alpaka::alpaka)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # Match the reference benchmark's native CPU code generation so the portable SIMD path can
+    # select the widest vector width supported by the build/run host.
+    target_compile_options(blake3_alpaka PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-march=native>
+    )
+endif()
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # GCC's default inlining budget outlines the std::simd shuffle constructor when the
+    # 16x16 transpose network is fully inlined; raise the limits so it lowers to shuffle ops.
+    target_compile_options(blake3_alpaka PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:--param=max-inline-insns-auto=10000>
+        $<$<COMPILE_LANGUAGE:CXX>:--param=max-inline-insns-single=100000>
+        $<$<COMPILE_LANGUAGE:CXX>:--param=inline-unit-growth=10000>
+        $<$<COMPILE_LANGUAGE:CXX>:--param=large-function-growth=10000>
+        $<$<COMPILE_LANGUAGE:CXX>:--param=large-function-insns=1000000>
+    )
+endif()
 alpaka_finalize(blake3_alpaka)
 set_target_properties(blake3_alpaka PROPERTIES FOLDER benchmarks/blake3)
 
 add_test(NAME blake3_alpaka_validate COMMAND blake3_alpaka --validate)
 add_test(NAME blake3_alpaka_validate_simd_packed COMMAND blake3_alpaka --validate-simd)
+add_test(NAME blake3_alpaka_validate_tree_fused COMMAND blake3_alpaka --validate --tree-fuse-height=5)
 add_test(
     NAME blake3_alpaka_benchmark_smoke
     COMMAND blake3_alpaka --message-size=16384 --num-messages=16 --runs=2 --warmup=1 --verify
+)
+add_test(
+    NAME blake3_alpaka_benchmark_shared_input_smoke
+    COMMAND blake3_alpaka --message-size=16384 --num-messages=16 --runs=2 --warmup=1 --verify --shared-input
 )
