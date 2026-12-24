@@ -40,6 +40,11 @@
 
 namespace alpaka
 {
+    namespace internal
+    {
+        struct SimdBitCastAccess;
+    }
+
     /** Simd vector
      *
      * @attention You should not use this type to create a buffer of SIMD vectors.
@@ -91,6 +96,8 @@ namespace alpaka
 
         /*Simds without elements are not allowed*/
         static_assert(T_width > 0u);
+
+        friend struct internal::SimdBitCastAccess;
 
         constexpr Simd() = default;
 
@@ -663,6 +670,184 @@ namespace alpaka
             }
         };
 
+        /** Internal access to Simd's private storage subobject and EmuSimd's array base. */
+        struct SimdBitCastAccess
+        {
+            template<typename T_Simd>
+            ALPAKA_FN_HOST_ACC static constexpr auto const& storage(T_Simd const& simd)
+            {
+                using Storage = typename T_Simd::Storage;
+                return static_cast<Storage const&>(simd);
+            }
+
+            template<typename T_ValueType, uint32_t T_Width>
+            ALPAKA_FN_HOST_ACC static constexpr std::array<T_ValueType, T_Width> const& emuArray(
+                EmuSimd<T_ValueType, T_Width> const& storage)
+            {
+                return static_cast<std::array<T_ValueType, T_Width> const&>(storage);
+            }
+        };
+
+        /** Storage-level bit-cast description for a Simd storage policy.
+         *
+         * The bit-cast operates on a trivially-copyable storage representation, not on the Simd wrapper.
+         * A wrapper may therefore have a user-provided copy constructor (and be non-trivially copyable)
+         * as long as its storage either is itself standard-layout/trivially-copyable, exposes a public
+         * std::array base at offset zero and can be constructed from that array, or is EmuSimd-derived
+         * with access to EmuSimd's protected std::array base. The representation has no extra bytes:
+         * sizeof(Rep) == sizeof(Storage) == T_Width * sizeof(T_ValueType). StdSimd delegates to its
+         * native std::simd value when that is trivially copyable/standard-layout with matching size, and
+         * keeps a lane-array fallback for scalar-ABI std::simd builds where the native type is non-trivial.
+         */
+        template<typename T_Storage, typename T_ValueType, uint32_t T_Width>
+        struct SimdStorageBitCast
+        {
+            using ArrayType = std::array<T_ValueType, T_Width>;
+            using EmuSimdType = EmuSimd<T_ValueType, T_Width>;
+
+            static constexpr bool isPublicArrayStorage
+                = std::is_convertible_v<T_Storage const&, ArrayType const&>
+                  && std::is_constructible_v<T_Storage, ArrayType const&>
+                  && std::is_standard_layout_v<T_Storage>
+                  && (sizeof(T_Storage) == sizeof(ArrayType));
+            static constexpr bool isEmuSimdDerivedStorage
+                = std::is_base_of_v<EmuSimdType, T_Storage>
+                  && std::is_convertible_v<T_Storage const&, EmuSimdType const&>
+                  && std::is_constructible_v<T_Storage, ArrayType const&>
+                  && std::is_standard_layout_v<T_Storage>
+                  && (sizeof(T_Storage) == sizeof(ArrayType));
+            static constexpr bool isTrivialStorage
+                = std::is_trivially_copyable_v<T_Storage>
+                  && std::is_standard_layout_v<T_Storage>
+                  && (sizeof(T_Storage) == sizeof(ArrayType));
+            static constexpr bool usesArrayRepresentation = isPublicArrayStorage || isEmuSimdDerivedStorage;
+            static constexpr bool valid
+                = ((usesArrayRepresentation && std::is_trivially_copyable_v<ArrayType>
+                    && std::is_standard_layout_v<ArrayType>)
+                   || isTrivialStorage)
+                  && (sizeof(ArrayType) == T_Width * sizeof(T_ValueType));
+            using Rep = std::conditional_t<usesArrayRepresentation, ArrayType, T_Storage>;
+
+            ALPAKA_FN_HOST_ACC static constexpr Rep const& get(T_Storage const& storage)
+            {
+                if constexpr(isEmuSimdDerivedStorage)
+                    return SimdBitCastAccess::emuArray(static_cast<EmuSimdType const&>(storage));
+                else if constexpr(isPublicArrayStorage)
+                    return static_cast<ArrayType const&>(storage);
+                else
+                    return storage;
+            }
+
+            ALPAKA_FN_HOST_ACC static constexpr T_Storage from(Rep const& rep)
+            {
+                if constexpr(usesArrayRepresentation)
+                    return T_Storage{rep};
+                else
+                    return rep;
+            }
+        };
+
+#if defined(ALPAKA_HAS_STD_SIMD) && ALPAKA_HAS_STD_SIMD
+        template<typename T_ValueType, uint32_t T_Width>
+        struct SimdStorageBitCast<StdSimd<T_ValueType, T_Width>, T_ValueType, T_Width>
+        {
+            using Storage = StdSimd<T_ValueType, T_Width>;
+            using BaseType = typename Storage::BaseType;
+            using LaneArray = std::array<T_ValueType, T_Width>;
+
+            static constexpr bool nativeValid
+                = std::is_trivially_copyable_v<BaseType>
+                  && std::is_standard_layout_v<Storage>
+                  && std::is_standard_layout_v<BaseType>
+                  && (sizeof(Storage) == sizeof(BaseType))
+                  && (sizeof(Storage) == T_Width * sizeof(T_ValueType));
+            static constexpr bool laneFallback
+                = std::is_standard_layout_v<Storage>
+                  && (sizeof(Storage) == sizeof(LaneArray))
+                  && (sizeof(Storage) == T_Width * sizeof(T_ValueType))
+                  && std::is_trivially_copyable_v<LaneArray>
+                  && std::is_standard_layout_v<LaneArray>;
+            static constexpr bool valid = nativeValid || laneFallback;
+            using Rep = std::conditional_t<nativeValid, BaseType, LaneArray>;
+
+            ALPAKA_FN_HOST_ACC static constexpr decltype(auto) get(Storage const& storage)
+            {
+                if constexpr(nativeValid)
+                    return storage.asNativeType();
+                else
+                {
+                    LaneArray lanes{};
+                    for(uint32_t i = 0u; i < T_Width; ++i)
+                        lanes[i] = static_cast<T_ValueType>(storage[i]);
+                    return lanes;
+                }
+            }
+
+            ALPAKA_FN_HOST_ACC static constexpr Storage from(Rep const& rep)
+            {
+                if constexpr(nativeValid)
+                    return Storage{rep};
+                else
+                {
+                    Storage result;
+                    for(uint32_t i = 0u; i < T_Width; ++i)
+                        result[i] = static_cast<T_ValueType>(rep[i]);
+                    return result;
+                }
+            }
+        };
+#endif
+
+        /** Storage policies expose value_type, reference and width() for storage-level bitCast. */
+        template<typename T_Storage>
+        concept SimdStoragePolicy = requires {
+            typename T_Storage::value_type;
+            typename T_Storage::reference;
+            T_Storage::width();
+        };
+
+        /** Storage-level bitCast trait: both storage policies must expose a valid trivially-copyable
+         * representation of equal total size. The outer Simd wrapper triviality is irrelevant. */
+        template<typename T_To, typename T_Input>
+            requires(
+                !isSimd_v<T_To> && !isSimd_v<T_Input> && SimdStoragePolicy<T_To> && SimdStoragePolicy<T_Input>)
+        struct IsBitCastable<T_To, T_Input>
+            : std::bool_constant<
+                  (sizeof(T_To) == sizeof(T_Input))
+                  && SimdStorageBitCast<T_To, typename T_To::value_type, T_To::width()>::valid
+                  && SimdStorageBitCast<T_Input, typename T_Input::value_type, T_Input::width()>::valid>
+        {
+        };
+
+        /** Storage-level BitCast::Op: bit_cast only between the trivially-copyable representations and
+         * construct the target storage through its normal constructor. Never bit_cast a wrapper. */
+        template<typename T_To, typename T_Input>
+            requires(
+                !isSimd_v<T_To> && !isSimd_v<T_Input> && SimdStoragePolicy<T_To> && SimdStoragePolicy<T_Input>
+                && (sizeof(T_To) == sizeof(T_Input))
+                && SimdStorageBitCast<T_To, typename T_To::value_type, T_To::width()>::valid
+                && SimdStorageBitCast<T_Input, typename T_Input::value_type, T_Input::width()>::valid)
+        struct BitCast::Op<T_To, T_Input>
+        {
+            ALPAKA_FN_HOST_ACC constexpr auto operator()(T_Input const& input) const -> T_To
+            {
+                using InputBits = SimdStorageBitCast<T_Input, typename T_Input::value_type, T_Input::width()>;
+                using TargetBits = SimdStorageBitCast<T_To, typename T_To::value_type, T_To::width()>;
+                using InputRep = typename InputBits::Rep;
+                using TargetRep = typename TargetBits::Rep;
+                static_assert(
+                    sizeof(InputRep) == sizeof(T_Input) && sizeof(TargetRep) == sizeof(T_To),
+                    "alpaka::bitCast: storage representation size must match the storage size");
+                static_assert(
+                    std::is_trivially_copyable_v<InputRep> && std::is_trivially_copyable_v<TargetRep>
+                        && std::is_standard_layout_v<InputRep> && std::is_standard_layout_v<TargetRep>,
+                    "alpaka::bitCast: storage representations must be trivially copyable and standard-layout");
+                auto const& inputRep = InputBits::get(input);
+                TargetRep const targetRep = std::bit_cast<TargetRep>(inputRep);
+                return TargetBits::from(targetRep);
+            }
+        };
+
         template<typename T_To, typename T_Source, bool T_BothSimd = isSimd_v<T_To> && isSimd_v<T_Source>>
         struct IsSimdBitsCompatible : std::false_type
         {
@@ -674,8 +859,13 @@ namespace alpaka
                   (sizeof(T_To) == sizeof(T_Source))
                   && (T_To::width() * sizeof(typename T_To::value_type) == sizeof(T_To))
                   && (T_Source::width() * sizeof(typename T_Source::value_type) == sizeof(T_Source))
+                  && (sizeof(typename T_To::Storage) == sizeof(T_To))
+                  && (sizeof(typename T_Source::Storage) == sizeof(T_Source))
+                  && std::is_standard_layout_v<T_To>
+                  && std::is_standard_layout_v<T_Source>
                   && std::is_trivially_copyable_v<typename T_To::value_type>
-                  && std::is_trivially_copyable_v<typename T_Source::value_type>>
+                  && std::is_trivially_copyable_v<typename T_Source::value_type>
+                  && IsBitCastable<typename T_To::Storage, typename T_Source::Storage>::value>
         {
         };
 
@@ -703,43 +893,19 @@ namespace alpaka
                     std::is_trivially_copyable_v<typename T_To::value_type>
                         && std::is_trivially_copyable_v<typename Source::value_type>,
                     "alpaka::bitCast: Simd value types must be trivially copyable");
-                if constexpr(std::is_trivially_copyable_v<Source> && std::is_trivially_copyable_v<T_To>)
-                {
-                    return std::bit_cast<T_To>(input);
-                }
-                else
-                {
-                    // Portable storage path for non-trivially-copyable custom SIMD storage: flatten
-                    // native scalar lane bytes, then regroup into target lanes. This matches
-                    // std::bit_cast object representation (native endianness/lane order). EmuSimd is
-                    // trivially copyable and takes the std::bit_cast path above.
-                    using SourceValue = typename Source::value_type;
-                    using TargetValue = typename T_To::value_type;
-                    constexpr uint32_t sourceBytes = sizeof(SourceValue);
-                    constexpr uint32_t targetBytes = sizeof(TargetValue);
-                    constexpr uint32_t totalBytes = sizeof(Source);
-                    static_assert(
-                        Source::width() * sourceBytes == totalBytes
-                            && T_To::width() * targetBytes == totalBytes,
-                        "alpaka::bitCast: Simd lane layout does not cover the total storage size");
-                    std::array<std::uint8_t, totalBytes> bytes{};
-                    for(uint32_t i = 0u; i < Source::width(); ++i)
-                    {
-                        auto const lane = static_cast<SourceValue>(input[i]);
-                        auto const laneBytes = std::bit_cast<std::array<std::uint8_t, sourceBytes>>(lane);
-                        for(uint32_t b = 0u; b < sourceBytes; ++b)
-                            bytes[i * sourceBytes + b] = laneBytes[b];
-                    }
-                    T_To result;
-                    for(uint32_t i = 0u; i < T_To::width(); ++i)
-                    {
-                        std::array<std::uint8_t, targetBytes> laneBytes{};
-                        for(uint32_t b = 0u; b < targetBytes; ++b)
-                            laneBytes[b] = bytes[i * targetBytes + b];
-                        result[i] = std::bit_cast<TargetValue>(laneBytes);
-                    }
-                    return result;
-                }
+                using TargetStorage = typename T_To::Storage;
+                using SourceStorage = typename Source::Storage;
+                static_assert(
+                    isBitCastable_v<TargetStorage, SourceStorage>,
+                    "alpaka::bitCast: Simd storage types must expose bit-castable representations");
+                /* Delegate to the storage-level bitCast: extract Simd's private storage subobject, let
+                 * the storage policy bit_cast its trivially-copyable representation (EmuSimd's
+                 * std::array base, StdSimd's native std::simd value, or a custom array-backed storage),
+                 * and wrap the casted storage into the target Simd via its normal constructor. The Simd
+                 * and EmuSimd wrappers are never bit_casted and need not be trivially copyable. */
+                SourceStorage const& sourceStorage = SimdBitCastAccess::storage(input);
+                TargetStorage const targetStorage = alpaka::bitCast<TargetStorage>(sourceStorage);
+                return T_To{targetStorage};
             }
         };
     } // namespace internal

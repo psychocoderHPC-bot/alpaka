@@ -29,6 +29,8 @@ namespace alpaka
 {
     namespace internal
     {
+        struct SimdBitCastAccess;
+
         /** Simd array storge for vector data
          *
          * The storage is aligned for native simd usage.
@@ -42,7 +44,14 @@ namespace alpaka
             using value_type = typename BaseType::value_type;
             using reference = typename BaseType::reference;
 
+            static consteval uint32_t width()
+            {
+                return T_width;
+            }
+
             using BaseType::operator[];
+
+            friend struct SimdBitCastAccess;
 
             constexpr EmuSimd() = default;
 
@@ -105,8 +114,10 @@ namespace alpaka
             constexpr void copyFrom(T_Type const* data, alpaka::concepts::Alignment auto alignment)
             {
                 constexpr bool isAligned = (alignment.template get<T_Type>() % alignof(ALPAKA_TYPEOF(*this))) == 0u;
-                /* Keep the aggregate copy only for NVIDIA/AMD GPU kernels. On RISC-V clang lowers it to a libc
-                 * memcpy for large packs, therefore all other targets copy lane by lane. */
+                /* Keep the aggregate pack copy only in NVIDIA/AMD device code: nvcc/clang GPU kernels are faster
+                 * with the aggregate copy, while on RISC-V clang lowers large aggregate copies to a scalar libc
+                 * memcpy. All other targets and unaligned pointers copy lane by lane. The same policy is used by
+                 * copyTo(). */
                 if constexpr(alpaka::isNvidiaOrAmdDeviceCode() && isAligned)
                     *(this) = *reinterpret_cast<ALPAKA_TYPEOF(*this) const*>(data);
                 else
@@ -119,6 +130,8 @@ namespace alpaka
             constexpr void copyTo(auto* data, alpaka::concepts::Alignment auto alignment) const
             {
                 constexpr bool isAligned = (alignment.template get<T_Type>() % alignof(ALPAKA_TYPEOF(*this))) == 0u;
+                /* Keep aligned stores aggregate in NVIDIA/AMD device code and lane-wise elsewhere, matching
+                 * copyFrom()'s compiler/architecture workaround. */
                 if constexpr(alpaka::isNvidiaOrAmdDeviceCode() && isAligned)
                     *reinterpret_cast<std::remove_const_t<ALPAKA_TYPEOF(*this)>*>(data) = (*this);
                 else

@@ -569,6 +569,9 @@ namespace blake3_bench
                 = inputPtr
                   + (chunkIndexBase + static_cast<std::uint64_t>(L) * laneStrideChunks) * 1024ull
                   + byteOffset;
+            /* Invariant: keep the native CUDA/HIP copyFrom branch before the trivially-copyable
+             * memcpy branch. copyFrom preserves the aligned aggregate vector load on CUDA/HIP; putting
+             * the memcpy branch first regressed V100 256M x1 by ~3x. */
             if constexpr(
                 std::is_same_v<ALPAKA_TYPEOF(alpaka::thisApi()), alpaka::api::Cuda>
                 || std::is_same_v<ALPAKA_TYPEOF(alpaka::thisApi()), alpaka::api::Hip>)
