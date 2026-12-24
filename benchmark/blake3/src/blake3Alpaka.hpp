@@ -125,7 +125,7 @@ namespace blake3_bench
     }
 
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && !defined(__HIP__) \
-    && defined(ALPAKA_HAS_STD_SIMD) && ALPAKA_HAS_STD_SIMD
+    && !defined(__AVX512F__) && defined(ALPAKA_HAS_STD_SIMD) && ALPAKA_HAS_STD_SIMD
     template<std::uint32_t N, typename T_Simd>
     ALPAKA_FN_INLINE ALPAKA_FN_ACC constexpr T_Simd blake3Rotr(T_Simd const& x)
     {
