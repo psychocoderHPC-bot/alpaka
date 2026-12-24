@@ -709,9 +709,10 @@ namespace alpaka
                 }
                 else
                 {
-                    // Portable storage path for non-trivially-copyable SIMD storage (e.g. EmuSimd on GPU
-                    // and oneAPI): flatten native scalar lane bytes, then regroup into target lanes.
-                    // This matches std::bit_cast object representation (native endianness/lane order).
+                    // Portable storage path for non-trivially-copyable custom SIMD storage: flatten
+                    // native scalar lane bytes, then regroup into target lanes. This matches
+                    // std::bit_cast object representation (native endianness/lane order). EmuSimd is
+                    // trivially copyable and takes the std::bit_cast path above.
                     using SourceValue = typename Source::value_type;
                     using TargetValue = typename T_To::value_type;
                     constexpr uint32_t sourceBytes = sizeof(SourceValue);

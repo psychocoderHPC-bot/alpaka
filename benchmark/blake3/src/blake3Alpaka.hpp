@@ -569,7 +569,16 @@ namespace blake3_bench
                 = inputPtr
                   + (chunkIndexBase + static_cast<std::uint64_t>(L) * laneStrideChunks) * 1024ull
                   + byteOffset;
-            if constexpr(std::is_trivially_copyable_v<T_Simd>)
+            if constexpr(
+                std::is_same_v<ALPAKA_TYPEOF(alpaka::thisApi()), alpaka::api::Cuda>
+                || std::is_same_v<ALPAKA_TYPEOF(alpaka::thisApi()), alpaka::api::Hip>)
+            {
+                // Native CUDA/HIP SIMD storage uses the aligned vector load through copyFrom.
+                rows[L].copyFrom(
+                    reinterpret_cast<std::uint32_t const*>(ptr),
+                    alpaka::Alignment<sizeof(T_Simd)>{});
+            }
+            else if constexpr(std::is_trivially_copyable_v<T_Simd>)
             {
 #if BLAKE3_BENCH_HOST_NATIVE_BUILTINS
                 ptr = static_cast<std::uint8_t const*>(
@@ -577,19 +586,10 @@ namespace blake3_bench
 #endif
                 std::memcpy(&rows[L], ptr, sizeof(T_Simd));
             }
-            else if constexpr(
-                std::is_same_v<ALPAKA_TYPEOF(alpaka::thisApi()), alpaka::api::Cuda>
-                || std::is_same_v<ALPAKA_TYPEOF(alpaka::thisApi()), alpaka::api::Hip>)
-            {
-                // Native CUDA/HIP EmuSimd supports the aligned vector load through copyFrom.
-                rows[L].copyFrom(
-                    reinterpret_cast<std::uint32_t const*>(ptr),
-                    alpaka::Alignment<sizeof(T_Simd)>{});
-            }
             else
             {
-                // Non-trivially-copyable EmuSimd (e.g. SYCL/oneAPI device): construct lane by lane
-                // from bytes instead of memcpy into a live non-trivial object.
+                // Non-trivially-copyable custom SIMD storage (e.g. SYCL/oneAPI device):
+                // construct lane by lane from bytes instead of memcpy into a non-trivial object.
                 T_Simd loaded;
                 for(std::uint32_t lane = 0u; lane < W; ++lane)
                     loaded[lane] = blake3LoadLeWord(ptr + static_cast<std::size_t>(lane) * 4u, 4u);

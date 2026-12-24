@@ -37,6 +37,23 @@ namespace
         NonTrivial& operator=(NonTrivial const&) = default;
     };
 
+    template<typename T_Type, std::uint32_t T_width>
+    struct NonTrivialEmuSimd : alpaka::internal::EmuSimd<T_Type, T_width>
+    {
+        using Base = alpaka::internal::EmuSimd<T_Type, T_width>;
+        using Base::asNativeType;
+        using Base::operator[];
+        using reference = typename Base::reference;
+
+        constexpr NonTrivialEmuSimd() = default;
+        constexpr NonTrivialEmuSimd(NonTrivialEmuSimd const& other) : Base{other}
+        {
+        }
+        constexpr NonTrivialEmuSimd(NonTrivialEmuSimd&&) = default;
+        constexpr NonTrivialEmuSimd& operator=(NonTrivialEmuSimd const&) = default;
+        constexpr NonTrivialEmuSimd& operator=(NonTrivialEmuSimd&&) = default;
+    };
+
     template<typename T_To, typename T_Input>
     concept IsBitCastCallable = requires(T_Input in) { bitCast<T_To>(in); };
 
@@ -184,12 +201,14 @@ TEST_CASE("bitCast host scalar constexpr and cv/ref handling", "[utility][bitCas
     static_assert(std::is_same_v<decltype(bitCast<U32x4&&>(std::move(simd))), U32x4&&>);
 }
 
-TEST_CASE("bitCast EmuSimd portable lane-byte path (host)", "[utility][bitCast]")
+TEST_CASE("bitCast EmuSimd whole-storage bit_cast path (host)", "[utility][bitCast]")
 {
     using S3 = Simd<std::uint32_t, 3u>; // non-power-of-two width -> EmuSimd on host
     using B12 = Simd<std::uint8_t, 12u>;
     using H6 = Simd<std::uint16_t, 6u>;
-    static_assert(!std::is_trivially_copyable_v<S3>);
+    static_assert(std::is_trivially_copyable_v<S3>);
+    static_assert(std::is_trivially_copyable_v<B12>);
+    static_assert(std::is_trivially_copyable_v<H6>);
     static_assert(std::is_same_v<typename S3::Storage, alpaka::internal::EmuSimd<std::uint32_t, 3u>>);
     static_assert(isBitCastable_v<B12, S3>);
     static_assert(isBitCastable_v<S3, B12>);
@@ -199,6 +218,9 @@ TEST_CASE("bitCast EmuSimd portable lane-byte path (host)", "[utility][bitCast]"
     S3 const input{0x01020304u, 0xA1B2C3D4u, 0x11223344u};
     B12 const bytes = bitCast<B12>(input);
     H6 const halves = bitCast<H6>(input);
+    B12 const bytesDirect = std::bit_cast<B12>(input);
+    for(std::uint32_t i = 0u; i < 12u; ++i)
+        CHECK(bytes[i] == bytesDirect[i]);
 
     for(std::uint32_t i = 0u; i < 3u; ++i)
     {
@@ -286,4 +308,31 @@ TEMPLATE_LIST_TEST_CASE("bitCast", "[utility][bitCast]", TestBackends)
     // bitCast<U8x16>(U16x8) bytes match the original byte view exactly.
     for(std::uint32_t i = 0u; i < U8x16::width(); ++i)
         CHECK(hOut[31u + i] == hOut[3u + i]);
+}
+
+TEST_CASE("bitCast custom non-trivially-copyable Simd storage portable fallback (host)", "[utility][bitCast]")
+{
+    using Storage3 = NonTrivialEmuSimd<std::uint32_t, 3u>;
+    using Storage12 = NonTrivialEmuSimd<std::uint8_t, 12u>;
+    using S3 = Simd<std::uint32_t, 3u, Storage3>;
+    using B12 = Simd<std::uint8_t, 12u, Storage12>;
+    static_assert(!std::is_trivially_copyable_v<Storage3>);
+    static_assert(!std::is_trivially_copyable_v<S3>);
+    static_assert(!std::is_trivially_copyable_v<B12>);
+    static_assert(isBitCastable_v<B12, S3>);
+    static_assert(isBitCastable_v<S3, B12>);
+
+    S3 input;
+    input[0] = 0x01020304u;
+    input[1] = 0xA1B2C3D4u;
+    input[2] = 0x11223344u;
+    B12 const bytes = bitCast<B12>(input);
+    S3 const roundTrip = bitCast<S3>(bytes);
+    for(std::uint32_t i = 0u; i < 3u; ++i)
+    {
+        CHECK(roundTrip[i] == input[i]);
+        auto const wordBytes = std::bit_cast<std::array<std::uint8_t, 4u>>(input[i]);
+        for(std::uint32_t b = 0u; b < 4u; ++b)
+            CHECK(bytes[i * 4u + b] == wordBytes[b]);
+    }
 }
