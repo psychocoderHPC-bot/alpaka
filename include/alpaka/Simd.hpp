@@ -662,6 +662,86 @@ namespace alpaka
                 return std::forward<decltype(input)>(input);
             }
         };
+
+        template<typename T_To, typename T_Source, bool T_BothSimd = isSimd_v<T_To> && isSimd_v<T_Source>>
+        struct IsSimdBitsCompatible : std::false_type
+        {
+        };
+
+        template<typename T_To, typename T_Source>
+        struct IsSimdBitsCompatible<T_To, T_Source, true>
+            : std::bool_constant<
+                  (sizeof(T_To) == sizeof(T_Source))
+                  && (T_To::width() * sizeof(typename T_To::value_type) == sizeof(T_To))
+                  && (T_Source::width() * sizeof(typename T_Source::value_type) == sizeof(T_Source))
+                  && std::is_trivially_copyable_v<typename T_To::value_type>
+                  && std::is_trivially_copyable_v<typename T_Source::value_type>>
+        {
+        };
+
+        template<typename T_To, typename T_Type, uint32_t T_width, typename T_Storage>
+        struct IsBitCastable<T_To, alpaka::Simd<T_Type, T_width, T_Storage>>
+            : IsSimdBitsCompatible<T_To, alpaka::Simd<T_Type, T_width, T_Storage>>
+        {
+        };
+
+        template<typename T_To, typename T_Type, uint32_t T_width, typename T_Storage>
+        struct BitCast::Op<T_To, alpaka::Simd<T_Type, T_width, T_Storage>>
+        {
+            using Source = alpaka::Simd<T_Type, T_width, T_Storage>;
+
+            ALPAKA_FN_HOST_ACC constexpr auto operator()(Source const& input) const -> T_To
+                requires IsSimdBitsCompatible<T_To, Source>::value
+            {
+                static_assert(isSimd_v<T_To>, "alpaka::bitCast: target must be an alpaka::Simd type");
+                static_assert(sizeof(T_To) == sizeof(Source), "alpaka::bitCast: Simd types must have equal size");
+                static_assert(
+                    T_To::width() * sizeof(typename T_To::value_type) == sizeof(T_To)
+                        && Source::width() * sizeof(typename Source::value_type) == sizeof(Source),
+                    "alpaka::bitCast: Simd lane layout must cover the total storage size");
+                static_assert(
+                    std::is_trivially_copyable_v<typename T_To::value_type>
+                        && std::is_trivially_copyable_v<typename Source::value_type>,
+                    "alpaka::bitCast: Simd value types must be trivially copyable");
+                if constexpr(std::is_trivially_copyable_v<Source> && std::is_trivially_copyable_v<T_To>)
+                {
+                    return std::bit_cast<T_To>(input);
+                }
+                else
+                {
+                    // Portable storage path for non-trivially-copyable custom SIMD storage: flatten
+                    // native scalar lane bytes, then regroup into target lanes. This matches
+                    // std::bit_cast object representation (native endianness/lane order). EmuSimd is
+                    // trivially copyable and takes the std::bit_cast path above.
+                    using SourceValue = typename Source::value_type;
+                    using TargetValue = typename T_To::value_type;
+                    constexpr uint32_t sourceBytes = sizeof(SourceValue);
+                    constexpr uint32_t targetBytes = sizeof(TargetValue);
+                    constexpr uint32_t totalBytes = sizeof(Source);
+                    static_assert(
+                        Source::width() * sourceBytes == totalBytes
+                            && T_To::width() * targetBytes == totalBytes,
+                        "alpaka::bitCast: Simd lane layout does not cover the total storage size");
+                    std::array<std::uint8_t, totalBytes> bytes{};
+                    for(uint32_t i = 0u; i < Source::width(); ++i)
+                    {
+                        auto const lane = static_cast<SourceValue>(input[i]);
+                        auto const laneBytes = std::bit_cast<std::array<std::uint8_t, sourceBytes>>(lane);
+                        for(uint32_t b = 0u; b < sourceBytes; ++b)
+                            bytes[i * sourceBytes + b] = laneBytes[b];
+                    }
+                    T_To result;
+                    for(uint32_t i = 0u; i < T_To::width(); ++i)
+                    {
+                        std::array<std::uint8_t, targetBytes> laneBytes{};
+                        for(uint32_t b = 0u; b < targetBytes; ++b)
+                            laneBytes[b] = bytes[i * targetBytes + b];
+                        result[i] = std::bit_cast<TargetValue>(laneBytes);
+                    }
+                    return result;
+                }
+            }
+        };
     } // namespace internal
 }; // namespace alpaka
 
