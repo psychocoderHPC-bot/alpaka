@@ -34,8 +34,18 @@
 #include <type_traits>
 #include <utility>
 
+// Host-only GCC/Clang builtins and std::simd helpers are valid only in a native host pass, not
+// in CUDA/HIP/SYCL device passes (including nvcc/hipcc translation passes).
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && !defined(__HIP__) \
+    && !defined(__SYCL_DEVICE_ONLY__) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#    define BLAKE3_BENCH_HOST_NATIVE_BUILTINS 1
+#else
+#    define BLAKE3_BENCH_HOST_NATIVE_BUILTINS 0
+#endif
+
 namespace blake3_bench
 {
+    inline constexpr bool blake3LittleEndian = (std::endian::native == std::endian::little);
     inline constexpr std::uint32_t BLAKE3_BLOCK_LEN = 64u;
     inline constexpr std::uint32_t BLAKE3_CHUNK_LEN = 1024u;
     inline constexpr std::uint32_t BLAKE3_OUT_LEN = 32u;
@@ -75,23 +85,35 @@ namespace blake3_bench
             T_MaxConcurrencyBytes);
     }
 
+    /// Shared padded-extent decision used by both kernels and host statistics. Returns the padded
+    /// job count, or totalJobs when padding is not applicable or would overflow the 32-bit extent.
+    ALPAKA_FN_HOST_ACC constexpr std::uint32_t blake3PaddedJobsForConfig(
+        std::uint32_t totalJobs,
+        std::uint32_t gridWorkers,
+        Blake3SimdPackConfig cfg)
+    {
+        std::uint32_t const simdWidth = cfg.simdWidth;
+        if(simdWidth <= 1u || gridWorkers == 0u || (totalJobs % simdWidth) != 0u)
+            return totalJobs;
+        std::uint64_t const packs64 = static_cast<std::uint64_t>(totalJobs) / simdWidth;
+        std::uint64_t const workers = static_cast<std::uint64_t>(gridWorkers);
+        std::uint64_t const packsPerRound = workers * static_cast<std::uint64_t>(cfg.packsPerCall);
+        if(packsPerRound == 0ull)
+            return totalJobs;
+        std::uint64_t const paddedPacks = ((packs64 + packsPerRound - 1ull) / packsPerRound) * packsPerRound;
+        std::uint64_t const paddedJobs = paddedPacks * static_cast<std::uint64_t>(simdWidth);
+        if(paddedJobs <= std::numeric_limits<std::uint32_t>::max())
+            return static_cast<std::uint32_t>(paddedJobs);
+        return totalJobs;
+    }
+
     template<typename T_Api, typename T_Kind, std::uint32_t T_MaxConcurrencyBytes>
     ALPAKA_FN_INLINE ALPAKA_FN_ACC std::uint32_t blake3PaddedJobs(
         std::uint32_t totalJobs,
         std::uint32_t gridWorkers)
     {
         constexpr Blake3SimdPackConfig cfg = blake3SimdPackConfigFor<T_Api, T_Kind, T_MaxConcurrencyBytes>();
-        constexpr std::uint32_t simdWidth = cfg.simdWidth;
-        if(simdWidth <= 1u || gridWorkers == 0u || (totalJobs % simdWidth) != 0u)
-            return totalJobs;
-        std::uint64_t const packs64 = static_cast<std::uint64_t>(totalJobs) / simdWidth;
-        std::uint64_t const workers = static_cast<std::uint64_t>(gridWorkers);
-        std::uint64_t const packsPerRound = workers * static_cast<std::uint64_t>(cfg.packsPerCall);
-        std::uint64_t const paddedPacks = ((packs64 + packsPerRound - 1ull) / packsPerRound) * packsPerRound;
-        std::uint64_t const paddedJobs = paddedPacks * simdWidth;
-        if(paddedJobs <= std::numeric_limits<std::uint32_t>::max())
-            return static_cast<std::uint32_t>(paddedJobs);
-        return totalJobs;
+        return blake3PaddedJobsForConfig(totalJobs, gridWorkers, cfg);
     }
 
     inline constexpr std::uint32_t BLAKE3_CHUNK_START = 1u;
@@ -124,26 +146,40 @@ namespace blake3_bench
         return static_cast<std::uint32_t>(schedule[R][I]);
     }
 
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && !defined(__HIP__) \
-    && !defined(__AVX512F__) && defined(ALPAKA_HAS_STD_SIMD) && ALPAKA_HAS_STD_SIMD
+#if BLAKE3_BENCH_HOST_NATIVE_BUILTINS && !defined(__AVX512F__) && defined(ALPAKA_HAS_STD_SIMD) \
+    && ALPAKA_HAS_STD_SIMD
     template<std::uint32_t N, typename T_Simd>
     ALPAKA_FN_INLINE ALPAKA_FN_ACC constexpr T_Simd blake3Rotr(T_Simd const& x)
     {
-        if constexpr(N == 8u || N == 16u)
+        if constexpr((N == 8u || N == 16u))
         {
             constexpr std::uint32_t W = T_Simd::width();
             using ByteSimd = alpaka::Simd<std::uint8_t, 4u * W>;
-            ByteSimd const bx = std::bit_cast<ByteSimd>(x);
-            using NativeByte = std::remove_cvref_t<decltype(bx.asStorage().asNativeType())>;
-            NativeByte const& bytes = bx.asStorage().asNativeType();
-            constexpr std::uint32_t shift = (N == 8u) ? 1u : 2u;
-            NativeByte const rotated(
-                [&](std::uint32_t const i) -> std::uint8_t
-                {
-                    return bytes[(i / 4u) * 4u + ((i % 4u + shift) & 3u)];
-                });
-            typename ByteSimd::Storage const storage(rotated);
-            return std::bit_cast<T_Simd>(ByteSimd{storage});
+            // Byte-shuffle rotation assumes little-endian memory order and a host API SIMD type
+            // with trivially copyable storage (std::simd on host). Otherwise use portable shifts.
+            constexpr bool eligible
+                = blake3LittleEndian
+                  && std::is_same_v<ALPAKA_TYPEOF(alpaka::thisApi()), alpaka::api::Host>
+                  && std::is_trivially_copyable_v<T_Simd>
+                  && std::is_trivially_copyable_v<typename T_Simd::Storage>
+                  && std::is_trivially_copyable_v<ByteSimd>
+                  && std::is_trivially_copyable_v<typename ByteSimd::Storage>;
+            if constexpr(eligible)
+            {
+                ByteSimd const bx = std::bit_cast<ByteSimd>(x);
+                using NativeByte = std::remove_cvref_t<decltype(bx.asStorage().asNativeType())>;
+                NativeByte const& bytes = bx.asStorage().asNativeType();
+                constexpr std::uint32_t shift = (N == 8u) ? 1u : 2u;
+                NativeByte const rotated(
+                    [&](std::uint32_t const i) -> std::uint8_t
+                    {
+                        return bytes[(i / 4u) * 4u + ((i % 4u + shift) & 3u)];
+                    });
+                typename ByteSimd::Storage const storage(rotated);
+                return std::bit_cast<T_Simd>(ByteSimd{storage});
+            }
+            else
+                return (x >> N) | (x << (32u - N));
         }
         else
             return (x >> N) | (x << (32u - N));
@@ -487,11 +523,32 @@ namespace blake3_bench
                 = inputPtr
                   + (chunkIndexBase + static_cast<std::uint64_t>(L) * laneStrideChunks) * 1024ull
                   + byteOffset;
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && !defined(__HIP__)
-            ptr = static_cast<std::uint8_t const*>(
-                __builtin_assume_aligned(ptr, sizeof(T_Simd)));
+            if constexpr(std::is_trivially_copyable_v<T_Simd>)
+            {
+#if BLAKE3_BENCH_HOST_NATIVE_BUILTINS
+                ptr = static_cast<std::uint8_t const*>(
+                    __builtin_assume_aligned(ptr, sizeof(T_Simd)));
 #endif
-            std::memcpy(&rows[L], ptr, sizeof(T_Simd));
+                std::memcpy(&rows[L], ptr, sizeof(T_Simd));
+            }
+            else if constexpr(
+                std::is_same_v<ALPAKA_TYPEOF(alpaka::thisApi()), alpaka::api::Cuda>
+                || std::is_same_v<ALPAKA_TYPEOF(alpaka::thisApi()), alpaka::api::Hip>)
+            {
+                // Native CUDA/HIP EmuSimd supports the aligned vector load through copyFrom.
+                rows[L].copyFrom(
+                    reinterpret_cast<std::uint32_t const*>(ptr),
+                    alpaka::Alignment<sizeof(T_Simd)>{});
+            }
+            else
+            {
+                // Non-trivially-copyable EmuSimd (e.g. SYCL/oneAPI device): construct lane by lane
+                // from bytes instead of memcpy into a live non-trivial object.
+                T_Simd loaded;
+                for(std::uint32_t lane = 0u; lane < W; ++lane)
+                    loaded[lane] = blake3LoadLeWord(ptr + static_cast<std::size_t>(lane) * 4u, 4u);
+                rows[L] = loaded;
+            }
         };
         (loadRow(std::integral_constant<std::size_t, Ls>{}), ...);
     }
@@ -509,10 +566,10 @@ namespace blake3_bench
          ...);
     }
 
-    /// Portable software prefetch hint; ignored on GPU toolchains and non-GNU compilers.
+    /// Portable software prefetch hint; ignored on GPU/SYCL device toolchains and non-GNU compilers.
     ALPAKA_FN_INLINE ALPAKA_FN_ACC void blake3Prefetch(std::uint8_t const* ptr)
     {
-#if(defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && !defined(__HIP__)
+#if BLAKE3_BENCH_HOST_NATIVE_BUILTINS
         __builtin_prefetch(ptr, 0, 3);
 #else
         alpaka::unused(ptr);
@@ -521,9 +578,14 @@ namespace blake3_bench
 
     ALPAKA_FN_INLINE ALPAKA_FN_ACC std::uint32_t blake3LoadAlignedU32(std::uint8_t const* ptr)
     {
-        std::uint32_t value;
-        std::memcpy(&value, ptr, sizeof(value));
-        return value;
+        if constexpr(blake3LittleEndian)
+        {
+            std::uint32_t value;
+            std::memcpy(&value, ptr, sizeof(value));
+            return value;
+        }
+        else
+            return blake3LoadLeWord(ptr, 4u);
     }
 
     /// Load one 64-byte block for every lane into a transposed [16][W] message array.
@@ -542,91 +604,96 @@ namespace blake3_bench
     {
         bool const fullBlock
             = static_cast<std::uint64_t>(blockIdx) * 64ull + 64ull <= static_cast<std::uint64_t>(chunkLen);
-        if constexpr(W == 1u)
+        // The aligned raw-byte fast paths interpret memory bytes as little-endian words.
+        // Big-endian hosts fall through to blake3SafeLaneWord.
+        if constexpr(blake3LittleEndian)
         {
-            if(fullBlock && inputAlignedGroup)
+            if constexpr(W == 1u)
             {
-                std::uint8_t const* ptr
-                    = inputPtr + chunkIndexBase * 1024ull + static_cast<std::uint64_t>(blockIdx) * 64ull;
-                std::memcpy(msgRows, ptr, 64u);
-                return;
-            }
-        }
-        else
-        {
-            if(fullBlock && inputAlignedGroup)
-            {
-                using S = alpaka::Simd<std::uint32_t, W>;
-                constexpr std::uint32_t groups = 16u / W;
-                // Prefetch ahead for every lane: the concurrent chunk streams overload the
-                // hardware prefetcher and would otherwise stall the block loop on DRAM latency.
-                constexpr std::uint32_t prefetchDistance = W >= 16u ? 2u : 4u;
-                std::uint32_t const futureBlock = blockIdx + prefetchDistance;
-                if(futureBlock < 16u)
+                if(fullBlock && inputAlignedGroup)
                 {
-                    if(static_cast<std::uint64_t>(futureBlock) * 64ull
-                       < static_cast<std::uint64_t>(chunkLen))
+                    std::uint8_t const* ptr
+                        = inputPtr + chunkIndexBase * 1024ull + static_cast<std::uint64_t>(blockIdx) * 64ull;
+                    std::memcpy(msgRows, ptr, 64u);
+                    return;
+                }
+            }
+            else
+            {
+                if(fullBlock && inputAlignedGroup)
+                {
+                    using S = alpaka::Simd<std::uint32_t, W>;
+                    constexpr std::uint32_t groups = 16u / W;
+                    // Prefetch ahead for every lane: the concurrent chunk streams overload the
+                    // hardware prefetcher and would otherwise stall the block loop on DRAM latency.
+                    constexpr std::uint32_t prefetchDistance = W >= 16u ? 2u : 4u;
+                    std::uint32_t const futureBlock = blockIdx + prefetchDistance;
+                    if(futureBlock < 16u)
                     {
-                        std::uint64_t const pfOffset = static_cast<std::uint64_t>(futureBlock) * 64ull;
+                        if(static_cast<std::uint64_t>(futureBlock) * 64ull
+                           < static_cast<std::uint64_t>(chunkLen))
+                        {
+                            std::uint64_t const pfOffset = static_cast<std::uint64_t>(futureBlock) * 64ull;
+                            for(std::uint32_t l = 0u; l < W; ++l)
+                            {
+                                std::uint64_t const chunkIndex
+                                    = chunkIndexBase + static_cast<std::uint64_t>(l) * laneStrideChunks;
+                                blake3Prefetch(inputPtr + chunkIndex * 1024ull + pfOffset);
+                            }
+                        }
+                    }
+                    else if(nextPackValid)
+                    {
+                        // The next strided pack of this worker starts at a new chunk group; prefetch
+                        // its first blocks while finishing the current pack so the stream never stalls.
+                        std::uint64_t const pfOffset
+                            = static_cast<std::uint64_t>(futureBlock - 16u) * 64ull;
+                        for(std::uint32_t l = 0u; l < W; ++l)
+                        {
+                            std::uint64_t const chunkIndex
+                                = nextPackBase + static_cast<std::uint64_t>(l) * laneStrideChunks;
+                            blake3Prefetch(inputPtr + chunkIndex * 1024ull + pfOffset);
+                        }
+                    }
+                    for(std::uint32_t g = 0u; g < groups; ++g)
+                    {
+                        S rows[W];
+                        std::uint64_t const byteOffset
+                            = static_cast<std::uint64_t>(blockIdx) * 64ull
+                              + static_cast<std::uint64_t>(g) * W * 4ull;
+                        blake3LoadGroupRows<S, W>(
+                            rows,
+                            inputPtr,
+                            chunkIndexBase,
+                            laneStrideChunks,
+                            byteOffset,
+                            std::make_index_sequence<W>{});
+                        blake3Transpose<S, W>(rows);
+                        blake3StoreGroupRows<S, W>(
+                            rows,
+                            msgRows,
+                            g * W,
+                            std::make_index_sequence<W>{});
+                    }
+                    return;
+                }
+                else if(fullBlock && inputAligned4)
+                {
+                    // Scalar fallback when the group vector load alignment is unavailable.
+                    std::uint64_t const blockByteOffset = static_cast<std::uint64_t>(blockIdx) * 64ull;
+                    for(std::uint32_t k = 0u; k < 16u; ++k)
+                    {
                         for(std::uint32_t l = 0u; l < W; ++l)
                         {
                             std::uint64_t const chunkIndex
                                 = chunkIndexBase + static_cast<std::uint64_t>(l) * laneStrideChunks;
-                            blake3Prefetch(inputPtr + chunkIndex * 1024ull + pfOffset);
+                            msgRows[k * W + l] = blake3LoadAlignedU32(
+                                inputPtr + chunkIndex * 1024ull + blockByteOffset
+                                + static_cast<std::uint64_t>(k) * 4ull);
                         }
                     }
+                    return;
                 }
-                else if(nextPackValid)
-                {
-                    // The next strided pack of this worker starts at a new chunk group; prefetch
-                    // its first blocks while finishing the current pack so the stream never stalls.
-                    std::uint64_t const pfOffset
-                        = static_cast<std::uint64_t>(futureBlock - 16u) * 64ull;
-                    for(std::uint32_t l = 0u; l < W; ++l)
-                    {
-                        std::uint64_t const chunkIndex
-                            = nextPackBase + static_cast<std::uint64_t>(l) * laneStrideChunks;
-                        blake3Prefetch(inputPtr + chunkIndex * 1024ull + pfOffset);
-                    }
-                }
-                for(std::uint32_t g = 0u; g < groups; ++g)
-                {
-                    S rows[W];
-                    std::uint64_t const byteOffset
-                        = static_cast<std::uint64_t>(blockIdx) * 64ull
-                          + static_cast<std::uint64_t>(g) * W * 4ull;
-                    blake3LoadGroupRows<S, W>(
-                        rows,
-                        inputPtr,
-                        chunkIndexBase,
-                        laneStrideChunks,
-                        byteOffset,
-                        std::make_index_sequence<W>{});
-                    blake3Transpose<S, W>(rows);
-                    blake3StoreGroupRows<S, W>(
-                        rows,
-                        msgRows,
-                        g * W,
-                        std::make_index_sequence<W>{});
-                }
-                return;
-            }
-            else if(fullBlock && inputAligned4)
-            {
-                // Scalar fallback when the group vector load alignment is unavailable.
-                std::uint64_t const blockByteOffset = static_cast<std::uint64_t>(blockIdx) * 64ull;
-                for(std::uint32_t k = 0u; k < 16u; ++k)
-                {
-                    for(std::uint32_t l = 0u; l < W; ++l)
-                    {
-                        std::uint64_t const chunkIndex
-                            = chunkIndexBase + static_cast<std::uint64_t>(l) * laneStrideChunks;
-                        msgRows[k * W + l] = blake3LoadAlignedU32(
-                            inputPtr + chunkIndex * 1024ull + blockByteOffset
-                            + static_cast<std::uint64_t>(k) * 4ull);
-                    }
-                }
-                return;
             }
         }
         for(std::uint32_t l = 0u; l < W; ++l)
@@ -831,7 +898,9 @@ namespace blake3_bench
                         = (static_cast<std::uint64_t>(baseJob) + packStrideJobs)
                           % static_cast<std::uint64_t>(chunksPerMsg);
                 }
-                bool const nextPackValid = nextPackBase < static_cast<std::uint64_t>(totalJobs);
+                bool const nextPackValid
+                    = nextPackBase + static_cast<std::uint64_t>(W)
+                      <= static_cast<std::uint64_t>(totalJobs);
                 for(std::uint32_t b = 0u; b < uniformBlockCount; ++b)
                 {
                     blake3LoadUniformBlock<W>(

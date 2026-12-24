@@ -24,9 +24,16 @@ endif()
 add_executable(blake3_alpaka "src/main.cpp")
 target_include_directories(blake3_alpaka PRIVATE "src")
 target_link_libraries(blake3_alpaka PUBLIC alpaka::alpaka)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+option(
+    BLAKE3_PORTABLE_BUILD
+    "Disable -march=native so the blake3 benchmark binary is portable across host CPUs"
+    OFF
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT BLAKE3_PORTABLE_BUILD)
     # Match the reference benchmark's native CPU code generation so the portable SIMD path can
-    # select the widest vector width supported by the build/run host.
+    # select the widest vector width supported by the build/run host. Note that -march=native
+    # makes the resulting binary host-specific; configure with -DBLAKE3_PORTABLE_BUILD=ON for a
+    # portable build.
     target_compile_options(blake3_alpaka PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:-march=native>
     )
@@ -47,7 +54,27 @@ set_target_properties(blake3_alpaka PROPERTIES FOLDER benchmarks/blake3)
 
 add_test(NAME blake3_alpaka_validate COMMAND blake3_alpaka --validate)
 add_test(NAME blake3_alpaka_validate_simd_packed COMMAND blake3_alpaka --validate-simd)
-add_test(NAME blake3_alpaka_validate_tree_fused COMMAND blake3_alpaka --validate --tree-fuse-height=5)
+add_test(
+    NAME blake3_alpaka_validate_tree_fused
+    COMMAND blake3_alpaka --validate-simd --tree-fuse-height=5
+)
+# GPU-gated W2 coverage: runs only GPU backends and CTest skips when none executed.
+add_test(
+    NAME blake3_alpaka_validate_simd_gpu_w2
+    COMMAND blake3_alpaka --validate-simd --pack-budget=2 --backend=Gpu
+)
+add_test(
+    NAME blake3_alpaka_validate_simd_w4
+    COMMAND blake3_alpaka --validate-simd --pack-budget=4
+)
+add_test(
+    NAME blake3_alpaka_pack_budget_unsupported
+    COMMAND blake3_alpaka --validate --pack-budget=32
+)
+add_test(
+    NAME blake3_alpaka_validate_shared_input_rejected
+    COMMAND blake3_alpaka --validate --shared-input
+)
 add_test(
     NAME blake3_alpaka_benchmark_smoke
     COMMAND blake3_alpaka --message-size=16384 --num-messages=16 --runs=2 --warmup=1 --verify
@@ -55,4 +82,53 @@ add_test(
 add_test(
     NAME blake3_alpaka_benchmark_shared_input_smoke
     COMMAND blake3_alpaka --message-size=16384 --num-messages=16 --runs=2 --warmup=1 --verify --shared-input
+)
+add_test(
+    NAME blake3_alpaka_benchmark_shared_input_packed_smoke
+    COMMAND blake3_alpaka --message-size=16384 --num-messages=16 --runs=2 --warmup=1 --verify --shared-input --pack-budget=4
+)
+add_test(
+    NAME blake3_alpaka_benchmark_verify_fallback_smoke
+    COMMAND blake3_alpaka --message-size=20480 --num-messages=8 --runs=1 --verify
+)
+add_test(
+    NAME blake3_alpaka_benchmark_shared_input_verify
+    COMMAND blake3_alpaka --message-size=20480 --num-messages=8 --runs=1 --verify --shared-input --pack-budget=4
+)
+
+set_tests_properties(
+    blake3_alpaka_validate
+    blake3_alpaka_validate_simd_packed
+    blake3_alpaka_validate_tree_fused
+    blake3_alpaka_validate_simd_gpu_w2
+    blake3_alpaka_validate_simd_w4
+    PROPERTIES
+        TIMEOUT 300
+)
+set_tests_properties(
+    blake3_alpaka_validate_simd_packed
+    blake3_alpaka_validate_tree_fused
+    blake3_alpaka_validate_simd_gpu_w2
+    blake3_alpaka_validate_simd_w4
+    PROPERTIES SKIP_RETURN_CODE 77
+)
+set_tests_properties(
+    blake3_alpaka_validate_simd_gpu_w2
+    PROPERTIES SKIP_REGULAR_EXPRESSION "Executed backends \\(0\\)|validation ran zero cases"
+)
+set_tests_properties(
+    blake3_alpaka_pack_budget_unsupported
+    blake3_alpaka_validate_shared_input_rejected
+    PROPERTIES
+        WILL_FAIL TRUE
+        TIMEOUT 30
+        FAIL_REGULAR_EXPRESSION "terminate called|Uncaught exception|what\\(\\)"
+)
+set_tests_properties(
+    blake3_alpaka_benchmark_smoke
+    blake3_alpaka_benchmark_shared_input_smoke
+    blake3_alpaka_benchmark_shared_input_packed_smoke
+    blake3_alpaka_benchmark_verify_fallback_smoke
+    blake3_alpaka_benchmark_shared_input_verify
+    PROPERTIES TIMEOUT 120
 )
