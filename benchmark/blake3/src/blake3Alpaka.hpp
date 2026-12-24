@@ -146,51 +146,56 @@ namespace blake3_bench
         return static_cast<std::uint32_t>(schedule[R][I]);
     }
 
-#if BLAKE3_BENCH_HOST_NATIVE_BUILTINS && !defined(__AVX512F__) && defined(ALPAKA_HAS_STD_SIMD) \
-    && ALPAKA_HAS_STD_SIMD
     template<std::uint32_t N, typename T_Simd>
-    ALPAKA_FN_INLINE ALPAKA_FN_ACC constexpr T_Simd blake3Rotr(T_Simd const& x)
-    {
-        if constexpr((N == 8u || N == 16u))
-        {
-            constexpr std::uint32_t W = T_Simd::width();
-            using ByteSimd = alpaka::Simd<std::uint8_t, 4u * W>;
-            // Byte-shuffle rotation assumes little-endian memory order and a host API SIMD type
-            // with trivially copyable storage (std::simd on host). Otherwise use portable shifts.
-            constexpr bool eligible
-                = blake3LittleEndian
-                  && std::is_same_v<ALPAKA_TYPEOF(alpaka::thisApi()), alpaka::api::Host>
-                  && std::is_trivially_copyable_v<T_Simd>
-                  && std::is_trivially_copyable_v<typename T_Simd::Storage>
-                  && std::is_trivially_copyable_v<ByteSimd>
-                  && std::is_trivially_copyable_v<typename ByteSimd::Storage>;
-            if constexpr(eligible)
-            {
-                ByteSimd const bx = std::bit_cast<ByteSimd>(x);
-                using NativeByte = std::remove_cvref_t<decltype(bx.asStorage().asNativeType())>;
-                NativeByte const& bytes = bx.asStorage().asNativeType();
-                constexpr std::uint32_t shift = (N == 8u) ? 1u : 2u;
-                NativeByte const rotated(
-                    [&](std::uint32_t const i) -> std::uint8_t
-                    {
-                        return bytes[(i / 4u) * 4u + ((i % 4u + shift) & 3u)];
-                    });
-                typename ByteSimd::Storage const storage(rotated);
-                return std::bit_cast<T_Simd>(ByteSimd{storage});
-            }
-            else
-                return (x >> N) | (x << (32u - N));
-        }
-        else
-            return (x >> N) | (x << (32u - N));
-    }
-#else
-    template<std::uint32_t N, typename T_Simd>
-    ALPAKA_FN_INLINE ALPAKA_FN_ACC constexpr T_Simd blake3Rotr(T_Simd const& x)
+    ALPAKA_FN_INLINE ALPAKA_FN_ACC constexpr T_Simd blake3RotrShift(T_Simd const& x)
     {
         return (x >> N) | (x << (32u - N));
     }
+
+    /// Portable byte-shuffle rotate shared by CPU and GPU via alpaka::bitCast.
+    template<std::uint32_t N, typename T_Simd>
+    ALPAKA_FN_INLINE ALPAKA_FN_ACC constexpr T_Simd blake3RotrBitCast(T_Simd const& x)
+    {
+        if constexpr((N == 8u || N == 16u) && blake3LittleEndian)
+        {
+            constexpr std::uint32_t W = T_Simd::width();
+            using ByteSimd = alpaka::Simd<std::uint8_t, 4u * W>;
+            ByteSimd const bytes = alpaka::bitCast<ByteSimd>(x);
+            using NativeByte = std::remove_cvref_t<decltype(bytes.asStorage().asNativeType())>;
+            NativeByte const& byteStorage = bytes.asStorage().asNativeType();
+            constexpr std::uint32_t shift = (N == 8u) ? 1u : 2u;
+            NativeByte const rotated(
+                [&](std::uint32_t const i) constexpr -> std::uint8_t
+                {
+                    return byteStorage[(i / 4u) * 4u + ((i % 4u + shift) & 3u)];
+                });
+            typename ByteSimd::Storage const storage(rotated);
+            return alpaka::bitCast<T_Simd>(ByteSimd{storage});
+        }
+        else
+            return blake3RotrShift<N>(x);
+    }
+
+    // Measured selection: the shared bitCast byte-shuffle rotate wins/ties on AVX2 host CPUs.
+    // AVX-512 hosts lower shift/or to vprord and GPU device code (CUDA/HIP/SYCL) was faster
+    // with shifts (H100 bitCast byte-shuffle regressed ~2-34%), so keep the shift path there.
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && !defined(__HIP__) \
+    && !defined(__SYCL_DEVICE_ONLY__) && !defined(__CUDA_ARCH__) \
+    && !(defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__ == 1) && !defined(__AVX512F__)
+#    define BLAKE3_BENCH_USE_BITCAST_ROTATE 1
+#else
+#    define BLAKE3_BENCH_USE_BITCAST_ROTATE 0
 #endif
+
+    template<std::uint32_t N, typename T_Simd>
+    ALPAKA_FN_INLINE ALPAKA_FN_ACC constexpr T_Simd blake3Rotr(T_Simd const& x)
+    {
+#if BLAKE3_BENCH_USE_BITCAST_ROTATE
+        return blake3RotrBitCast<N>(x);
+#else
+        return blake3RotrShift<N>(x);
+#endif
+    }
 
     /// Chaining value / 32-byte hash output, one SIMD vector per word.
     template<typename T_Simd>
