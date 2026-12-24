@@ -39,11 +39,6 @@ namespace alpaka
             using value_type = typename BaseType::value_type;
             using reference = typename BaseType::reference;
 
-            static consteval uint32_t width()
-            {
-                return T_width;
-            }
-
             using BaseType::operator[];
 
             constexpr StdSimd() = default;

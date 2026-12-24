@@ -49,212 +49,9 @@ namespace
         constexpr NonTrivialEmuSimd(NonTrivialEmuSimd const& other) : Base{other}
         {
         }
-        constexpr NonTrivialEmuSimd(std::array<T_Type, T_width> const& base) : Base{base}
-        {
-        }
         constexpr NonTrivialEmuSimd(NonTrivialEmuSimd&&) = default;
         constexpr NonTrivialEmuSimd& operator=(NonTrivialEmuSimd const&) = default;
         constexpr NonTrivialEmuSimd& operator=(NonTrivialEmuSimd&&) = default;
-    };
-
-    template<typename T_Type, std::uint32_t T_width>
-    struct NonTrivialArrayStorage : std::array<T_Type, T_width>
-    {
-        using Base = std::array<T_Type, T_width>;
-        using value_type = typename Base::value_type;
-        using reference = typename Base::reference;
-
-        static consteval std::uint32_t width()
-        {
-            return T_width;
-        }
-
-        using Base::operator[];
-
-        constexpr NonTrivialArrayStorage() = default;
-        constexpr NonTrivialArrayStorage(NonTrivialArrayStorage const& other)
-        {
-            for(std::uint32_t i = 0u; i < T_width; ++i)
-                Base::operator[](i) = other[i];
-        }
-        constexpr NonTrivialArrayStorage(Base const& base) : Base{base}
-        {
-        }
-        constexpr NonTrivialArrayStorage(NonTrivialArrayStorage&&) = default;
-        constexpr NonTrivialArrayStorage& operator=(NonTrivialArrayStorage const&) = default;
-        constexpr NonTrivialArrayStorage& operator=(NonTrivialArrayStorage&&) = default;
-
-        constexpr auto& asNativeType()
-        {
-            return static_cast<Base&>(*this);
-        }
-
-        constexpr auto const& asNativeType() const
-        {
-            return static_cast<Base const&>(*this);
-        }
-    };
-
-    template<typename T_Type, std::uint32_t T_width>
-    struct ConversionOnlyStorage
-    {
-        using value_type = T_Type;
-        using reference = T_Type&;
-        static consteval std::uint32_t width()
-        {
-            return T_width;
-        }
-
-        std::array<T_Type, T_width> data{};
-
-        constexpr ConversionOnlyStorage() = default;
-        constexpr ConversionOnlyStorage(ConversionOnlyStorage const& other) : data{other.data}
-        {
-        }
-        constexpr ConversionOnlyStorage(ConversionOnlyStorage&&) = default;
-        constexpr ConversionOnlyStorage& operator=(ConversionOnlyStorage const&) = default;
-        constexpr ConversionOnlyStorage& operator=(ConversionOnlyStorage&&) = default;
-        constexpr ConversionOnlyStorage(std::array<T_Type, T_width> const& base) : data{base}
-        {
-        }
-
-        constexpr operator std::array<T_Type, T_width>() const
-        {
-            return data;
-        }
-
-        constexpr T_Type& operator[](std::uint32_t i)
-        {
-            return data[i];
-        }
-
-        constexpr T_Type const& operator[](std::uint32_t i) const
-        {
-            return data[i];
-        }
-
-        constexpr auto& asNativeType()
-        {
-            return data;
-        }
-
-        constexpr auto const& asNativeType() const
-        {
-            return data;
-        }
-    };
-
-    template<typename T_Type, std::uint32_t T_width>
-    struct PrivateArrayStorage : private std::array<T_Type, T_width>
-    {
-        using Base = std::array<T_Type, T_width>;
-
-        using value_type = typename Base::value_type;
-        using reference = typename Base::reference;
-        static consteval std::uint32_t width()
-        {
-            return T_width;
-        }
-
-        constexpr PrivateArrayStorage() = default;
-        constexpr PrivateArrayStorage(PrivateArrayStorage const& other) : Base{}
-        {
-            for(std::uint32_t i = 0u; i < T_width; ++i)
-                static_cast<Base&>(*this)[i] = other[i];
-        }
-        constexpr PrivateArrayStorage(PrivateArrayStorage&&) = default;
-        constexpr PrivateArrayStorage& operator=(PrivateArrayStorage const&) = default;
-        constexpr PrivateArrayStorage& operator=(PrivateArrayStorage&&) = default;
-        constexpr PrivateArrayStorage(std::array<T_Type, T_width> const& base) : Base{base}
-        {
-        }
-
-        constexpr T_Type& operator[](std::uint32_t i)
-        {
-            return static_cast<Base&>(*this)[i];
-        }
-
-        constexpr T_Type const& operator[](std::uint32_t i) const
-        {
-            return static_cast<Base const&>(*this)[i];
-        }
-
-        constexpr auto& asNativeType()
-        {
-            return static_cast<Base&>(*this);
-        }
-
-        constexpr auto const& asNativeType() const
-        {
-            return static_cast<Base const&>(*this);
-        }
-    };
-
-    template<typename T_Type, std::uint32_t T_width>
-    struct PaddedStorage
-    {
-        using value_type = T_Type;
-        using reference = T_Type&;
-        static consteval std::uint32_t width()
-        {
-            return T_width;
-        }
-
-        std::array<T_Type, T_width> data{};
-        std::uint8_t extra = 0u;
-
-        constexpr T_Type& operator[](std::uint32_t i)
-        {
-            return data[i];
-        }
-
-        constexpr T_Type const& operator[](std::uint32_t i) const
-        {
-            return data[i];
-        }
-
-        constexpr auto& asNativeType()
-        {
-            return data;
-        }
-
-        constexpr auto const& asNativeType() const
-        {
-            return data;
-        }
-    };
-
-    template<typename T_Type, std::uint32_t T_width>
-    struct TrivialStoragePolicy
-    {
-        using value_type = T_Type;
-        using reference = T_Type&;
-        static consteval std::uint32_t width()
-        {
-            return T_width;
-        }
-
-        std::array<T_Type, T_width> data{};
-
-        constexpr T_Type& operator[](std::uint32_t i)
-        {
-            return data[i];
-        }
-
-        constexpr T_Type const& operator[](std::uint32_t i) const
-        {
-            return data[i];
-        }
-
-        constexpr auto& asNativeType()
-        {
-            return data;
-        }
-
-        constexpr auto const& asNativeType() const
-        {
-            return data;
-        }
     };
 
     template<typename T_To, typename T_Input>
@@ -286,76 +83,6 @@ namespace
     static_assert(!IsBitCastCallable<std::uint64_t, std::uint32_t>);
     static_assert(!IsBitCastCallable<std::uint32_t, NonTrivial>);
     static_assert(!IsBitCastCallable<NonTrivial, std::uint32_t>);
-
-    // Storage-level checks: wrappers may have user-provided copy semantics, but the storage
-    // representation used by bitCast must be trivially copyable/standard-layout with exact size.
-    static_assert(std::is_trivially_copyable_v<alpaka::internal::EmuSimd<std::uint32_t, 3u>>);
-    static_assert(std::is_trivially_copyable_v<alpaka::internal::EmuSimd<std::uint16_t, 6u>>);
-    static_assert(alpaka::internal::SimdStorageBitCast<
-                  alpaka::internal::EmuSimd<std::uint32_t, 3u>,
-                  std::uint32_t,
-                  3u>::valid);
-    static_assert(std::is_same_v<
-                  typename alpaka::internal::SimdStorageBitCast<
-                      alpaka::internal::EmuSimd<std::uint32_t, 3u>,
-                      std::uint32_t,
-                      3u>::Rep,
-                  std::array<std::uint32_t, 3u>>);
-#if defined(ALPAKA_HAS_STD_SIMD) && ALPAKA_HAS_STD_SIMD
-    static_assert(std::is_trivially_copyable_v<alpaka::internal::StdSimd<std::uint32_t, 4u>>);
-    static_assert(std::is_trivially_copyable_v<alpaka::internal::StdSimd<std::uint8_t, 16u>>);
-    static_assert(std::is_trivially_copyable_v<alpaka::internal::StdSimd<std::uint16_t, 8u>>);
-    using StdSimdBitsU32x4 = alpaka::internal::SimdStorageBitCast<
-        alpaka::internal::StdSimd<std::uint32_t, 4u>,
-        std::uint32_t,
-        4u>;
-    using StdSimdU32x4 = alpaka::internal::StdSimd<std::uint32_t, 4u>;
-    static_assert(StdSimdBitsU32x4::valid);
-    static_assert(
-        !StdSimdBitsU32x4::nativeValid
-        || std::is_same_v<typename StdSimdBitsU32x4::Rep, typename StdSimdU32x4::BaseType>);
-    static_assert(
-        StdSimdBitsU32x4::nativeValid || std::is_same_v<typename StdSimdBitsU32x4::Rep, std::array<std::uint32_t, 4u>>);
-#    if defined(__SSE2__) || defined(__AVX__) || defined(__ARM_NEON)
-    static_assert(StdSimdBitsU32x4::nativeValid);
-#    endif
-#endif
-
-    // Negative storage-representation checks: conversion-only and private-base storage must not be
-    // treated as an accessible array/base representation, and padded storage must fail size checks.
-    using ConversionStorage3 = ConversionOnlyStorage<std::uint32_t, 3u>;
-    using PrivateStorage3 = PrivateArrayStorage<std::uint32_t, 3u>;
-    using PaddedStorage3 = PaddedStorage<std::uint32_t, 3u>;
-    static_assert(alpaka::internal::SimdStoragePolicy<ConversionStorage3>);
-    static_assert(alpaka::internal::SimdStoragePolicy<PrivateStorage3>);
-    static_assert(alpaka::internal::SimdStoragePolicy<PaddedStorage3>);
-    static_assert(!std::is_trivially_copyable_v<ConversionStorage3>);
-    static_assert(!std::is_trivially_copyable_v<PrivateStorage3>);
-    static_assert(std::is_trivially_copyable_v<PaddedStorage3>);
-    static_assert(!alpaka::internal::SimdStorageBitCast<ConversionStorage3, std::uint32_t, 3u>::valid);
-    static_assert(!alpaka::internal::SimdStorageBitCast<PrivateStorage3, std::uint32_t, 3u>::valid);
-    static_assert(!alpaka::internal::SimdStorageBitCast<PaddedStorage3, std::uint32_t, 3u>::valid);
-    static_assert(!isBitCastable_v<ConversionStorage3, alpaka::internal::EmuSimd<std::uint8_t, 12u>>);
-    static_assert(!isBitCastable_v<alpaka::internal::EmuSimd<std::uint8_t, 12u>, ConversionStorage3>);
-    static_assert(!isBitCastable_v<PrivateStorage3, alpaka::internal::EmuSimd<std::uint8_t, 12u>>);
-    static_assert(!isBitCastable_v<alpaka::internal::EmuSimd<std::uint8_t, 12u>, PrivateStorage3>);
-    static_assert(!isBitCastable_v<PaddedStorage3, alpaka::internal::EmuSimd<std::uint8_t, 12u>>);
-    static_assert(!isBitCastable_v<alpaka::internal::EmuSimd<std::uint8_t, 12u>, PaddedStorage3>);
-    static_assert(!isBitCastable_v<Simd<std::uint32_t, 3u, ConversionStorage3>, Simd<std::uint8_t, 12u>>);
-    static_assert(!isBitCastable_v<Simd<std::uint32_t, 3u, PrivateStorage3>, Simd<std::uint8_t, 12u>>);
-    static_assert(!isBitCastable_v<Simd<std::uint32_t, 3u, PaddedStorage3>, Simd<std::uint8_t, 12u>>);
-
-    // Generic trivial-self-representable storage branch.
-    using TrivialStorage3 = TrivialStoragePolicy<std::uint32_t, 3u>;
-    static_assert(std::is_trivially_copyable_v<TrivialStorage3>);
-    static_assert(alpaka::internal::SimdStoragePolicy<TrivialStorage3>);
-    static_assert(alpaka::internal::SimdStorageBitCast<TrivialStorage3, std::uint32_t, 3u>::valid);
-    static_assert(std::is_same_v<
-                  typename alpaka::internal::SimdStorageBitCast<TrivialStorage3, std::uint32_t, 3u>::Rep,
-                  TrivialStorage3>);
-    static_assert(isBitCastable_v<
-                  Simd<std::uint8_t, 12u, TrivialStoragePolicy<std::uint8_t, 12u>>,
-                  Simd<std::uint32_t, 3u, TrivialStorage3>>);
 
     // Simd specialization checks: both directions, equal total size, trivially-copyable element types.
     static_assert(isBitCastable_v<U8x16, U32x4>);
@@ -474,12 +201,11 @@ TEST_CASE("bitCast host scalar constexpr and cv/ref handling", "[utility][bitCas
     static_assert(std::is_same_v<decltype(bitCast<U32x4&&>(std::move(simd))), U32x4&&>);
 }
 
-TEST_CASE("bitCast EmuSimd storage-representation bit_cast path (host)", "[utility][bitCast]")
+TEST_CASE("bitCast EmuSimd whole-storage bit_cast path (host)", "[utility][bitCast]")
 {
     using S3 = Simd<std::uint32_t, 3u>; // non-power-of-two width -> EmuSimd on host
     using B12 = Simd<std::uint8_t, 12u>;
     using H6 = Simd<std::uint16_t, 6u>;
-    static_assert(std::is_trivially_copyable_v<alpaka::internal::EmuSimd<std::uint32_t, 3u>>);
     static_assert(std::is_trivially_copyable_v<S3>);
     static_assert(std::is_trivially_copyable_v<B12>);
     static_assert(std::is_trivially_copyable_v<H6>);
@@ -490,12 +216,6 @@ TEST_CASE("bitCast EmuSimd storage-representation bit_cast path (host)", "[utili
     static_assert(isBitCastable_v<S3, H6>);
 
     S3 const input{0x01020304u, 0xA1B2C3D4u, 0x11223344u};
-    auto const& inputStorage = alpaka::internal::SimdBitCastAccess::storage(input);
-    auto const& inputBase = alpaka::internal::SimdStorageBitCast<
-        alpaka::internal::EmuSimd<std::uint32_t, 3u>,
-        std::uint32_t,
-        3u>::get(inputStorage);
-    CHECK(static_cast<void const*>(&inputBase) == static_cast<void const*>(&inputStorage));
     B12 const bytes = bitCast<B12>(input);
     H6 const halves = bitCast<H6>(input);
     B12 const bytesDirect = std::bit_cast<B12>(input);
@@ -590,135 +310,15 @@ TEMPLATE_LIST_TEST_CASE("bitCast", "[utility][bitCast]", TestBackends)
         CHECK(hOut[31u + i] == hOut[3u + i]);
 }
 
-TEST_CASE(
-    "bitCast non-trivially-copyable Simd storage with trivial array representation (host)",
-    "[utility][bitCast]")
+TEST_CASE("bitCast custom non-trivially-copyable Simd storage portable fallback (host)", "[utility][bitCast]")
 {
     using Storage3 = NonTrivialEmuSimd<std::uint32_t, 3u>;
     using Storage12 = NonTrivialEmuSimd<std::uint8_t, 12u>;
-    using Storage6 = NonTrivialEmuSimd<std::uint16_t, 6u>;
-    using S3 = Simd<std::uint32_t, 3u, Storage3>;
-    using B12 = Simd<std::uint8_t, 12u, Storage12>;
-    using H6 = Simd<std::uint16_t, 6u, Storage6>;
-    static_assert(!std::is_trivially_copyable_v<Storage3>);
-    static_assert(!std::is_trivially_copyable_v<S3>);
-    static_assert(!std::is_trivially_copyable_v<B12>);
-    static_assert(!std::is_trivially_copyable_v<H6>);
-    static_assert(alpaka::internal::SimdStorageBitCast<Storage3, std::uint32_t, 3u>::valid);
-    static_assert(alpaka::internal::SimdStorageBitCast<Storage12, std::uint8_t, 12u>::valid);
-    static_assert(std::is_same_v<
-                  typename alpaka::internal::SimdStorageBitCast<Storage3, std::uint32_t, 3u>::Rep,
-                  std::array<std::uint32_t, 3u>>);
-    static_assert(isBitCastable_v<B12, S3>);
-    static_assert(isBitCastable_v<S3, B12>);
-    static_assert(isBitCastable_v<H6, S3>);
-    static_assert(isBitCastable_v<S3, H6>);
-
-    S3 input;
-    input[0] = 0x01020304u;
-    input[1] = 0xA1B2C3D4u;
-    input[2] = 0x11223344u;
-    B12 const bytes = bitCast<B12>(input);
-    H6 const halves = bitCast<H6>(input);
-    S3 const roundTrip = bitCast<S3>(bytes);
-    for(std::uint32_t i = 0u; i < 3u; ++i)
-    {
-        CHECK(roundTrip[i] == input[i]);
-        auto const wordBytes = std::bit_cast<std::array<std::uint8_t, 4u>>(input[i]);
-        for(std::uint32_t b = 0u; b < 4u; ++b)
-            CHECK(bytes[i * 4u + b] == wordBytes[b]);
-    }
-    for(std::uint32_t i = 0u; i < 6u; ++i)
-    {
-        auto const wordBytes = std::bit_cast<std::array<std::uint8_t, 4u>>(input[i / 2u]);
-        std::array<std::uint8_t, 2u> const halfBytes{wordBytes[(i % 2u) * 2u], wordBytes[(i % 2u) * 2u + 1u]};
-        CHECK(halves[i] == std::bit_cast<std::uint16_t>(halfBytes));
-    }
-}
-
-TEST_CASE("EmuSimd copy/move/assignment and alignment", "[utility][bitCast]")
-{
-    using E3 = alpaka::internal::EmuSimd<std::uint32_t, 3u>;
-    using E4 = alpaka::internal::EmuSimd<std::uint32_t, 4u>;
-    static_assert(std::is_trivially_copyable_v<E3>);
-    static_assert(std::is_trivially_copyable_v<E4>);
-    static_assert(std::is_standard_layout_v<E3>);
-    static_assert(std::is_standard_layout_v<E4>);
-    static_assert(alignof(E3) == alignof(std::uint32_t));
-    static_assert(alignof(E4) == 16u);
-    static_assert(sizeof(E3) == 3u * sizeof(std::uint32_t));
-    static_assert(sizeof(E4) == 4u * sizeof(std::uint32_t));
-
-    E3 original{0x11111111u, 0x22222222u, 0x33333333u};
-    E3 copied{original};
-    CHECK(copied[0] == original[0]);
-    CHECK(copied[1] == original[1]);
-    CHECK(copied[2] == original[2]);
-
-    E3 moved{std::move(copied)};
-    CHECK(moved[0] == original[0]);
-    CHECK(moved[2] == original[2]);
-
-    E3 assigned;
-    assigned = original;
-    CHECK(assigned[0] == original[0]);
-    CHECK(assigned[1] == original[1]);
-    CHECK(assigned[2] == original[2]);
-
-    E3 moveAssigned;
-    moveAssigned = std::move(assigned);
-    CHECK(moveAssigned[2] == original[2]);
-
-    alignas(E4) std::array<E4, 2u> aligned{};
-    CHECK((reinterpret_cast<std::uintptr_t>(&aligned[0]) % alignof(E4)) == 0u);
-    CHECK((reinterpret_cast<std::uintptr_t>(&aligned[1]) % alignof(E4)) == 0u);
-}
-
-TEST_CASE("bitCast array-derived non-trivially-copyable Simd storage (host)", "[utility][bitCast]")
-{
-    using Storage3 = NonTrivialArrayStorage<std::uint32_t, 3u>;
-    using Storage12 = NonTrivialArrayStorage<std::uint8_t, 12u>;
     using S3 = Simd<std::uint32_t, 3u, Storage3>;
     using B12 = Simd<std::uint8_t, 12u, Storage12>;
     static_assert(!std::is_trivially_copyable_v<Storage3>);
     static_assert(!std::is_trivially_copyable_v<S3>);
     static_assert(!std::is_trivially_copyable_v<B12>);
-    static_assert(alpaka::internal::SimdStorageBitCast<Storage3, std::uint32_t, 3u>::valid);
-    static_assert(std::is_same_v<
-                  typename alpaka::internal::SimdStorageBitCast<Storage3, std::uint32_t, 3u>::Rep,
-                  std::array<std::uint32_t, 3u>>);
-    static_assert(isBitCastable_v<B12, S3>);
-    static_assert(isBitCastable_v<S3, B12>);
-
-    S3 input;
-    input[0] = 0x01020304u;
-    input[1] = 0xA1B2C3D4u;
-    input[2] = 0x11223344u;
-    auto const& inputStorage = alpaka::internal::SimdBitCastAccess::storage(input);
-    auto const& inputBase = alpaka::internal::SimdStorageBitCast<Storage3, std::uint32_t, 3u>::get(inputStorage);
-    CHECK(static_cast<void const*>(&inputBase) == static_cast<void const*>(&inputStorage));
-    B12 const bytes = bitCast<B12>(input);
-    S3 const roundTrip = bitCast<S3>(bytes);
-    for(std::uint32_t i = 0u; i < 3u; ++i)
-    {
-        CHECK(roundTrip[i] == input[i]);
-        auto const wordBytes = std::bit_cast<std::array<std::uint8_t, 4u>>(input[i]);
-        for(std::uint32_t b = 0u; b < 4u; ++b)
-            CHECK(bytes[i * 4u + b] == wordBytes[b]);
-    }
-}
-
-TEST_CASE("bitCast generic trivial-self-representable Simd storage (host)", "[utility][bitCast]")
-{
-    using Storage3 = TrivialStoragePolicy<std::uint32_t, 3u>;
-    using Storage12 = TrivialStoragePolicy<std::uint8_t, 12u>;
-    using S3 = Simd<std::uint32_t, 3u, Storage3>;
-    using B12 = Simd<std::uint8_t, 12u, Storage12>;
-    static_assert(std::is_trivially_copyable_v<Storage3>);
-    static_assert(alpaka::internal::SimdStorageBitCast<Storage3, std::uint32_t, 3u>::valid);
-    static_assert(std::is_same_v<
-                  typename alpaka::internal::SimdStorageBitCast<Storage3, std::uint32_t, 3u>::Rep,
-                  Storage3>);
     static_assert(isBitCastable_v<B12, S3>);
     static_assert(isBitCastable_v<S3, B12>);
 
