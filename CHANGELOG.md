@@ -3,6 +3,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Add `onHost::ReuseBuffer` and the `allocOrReuse`/`allocOrReuseDeferred` factories, which reuse an existing allocation when the target device can access it. Reuse is opportunistic and limited to `allocKind::Automatic`, and the `access` and `allocKind` tags are selected through a `MemoryPolicyList`.
+
 ## [3.0.0] - 2026-10-26
 
 alpaka 3.0.0 is a complete rewrite with a new API and implementation. 
