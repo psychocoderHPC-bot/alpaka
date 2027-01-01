@@ -2,7 +2,11 @@
 
 These snippets target the public `alpaka/alpaka.hpp` API. They are written to
 compile as C++20 host code. Use them as building blocks and keep the rules in
-the parent `SKILL.md` in mind.
+the parent `SKILL.md` in mind. Except where fully qualified, blocks assume
+`using namespace alpaka;` is active in the enclosing namespace. A using
+directive inside `main()` does not apply to kernel functors defined at global
+scope; wrap kernels and the using directive in a named namespace or qualify
+names with `alpaka::`.
 
 ## Device selection and dispatch
 
@@ -282,11 +286,18 @@ onAcc::memFence(acc, onAcc::scope::device, onAcc::order::release);
 // warp operations (use the runtime warp size, not 32)
 auto const warpSize = onAcc::warp::getSize(acc);
 auto const lane = onAcc::warp::getLaneIdx(acc);
+// acc[layer::block].idx()/count() and acc[layer::thread].idx()/count() return
+// Vec values; use structured binding or component access even in one dimension.
+auto const [blockIdx] = acc[layer::block].idx();
 auto sum = onAcc::warp::shflDown(acc, value, offset);
 auto b = onAcc::warp::ballot(acc, predicate);
 auto anyTrue = onAcc::warp::any(acc, predicate);
 auto allTrue = onAcc::warp::all(acc, predicate);
 auto mask = onAcc::warp::activemask(acc);
+(void)blockIdx;
+
+// outside the kernel
+auto const hostWarpSize = device.getDeviceProperties().warpSize;
 
 // math and bit intrinsics
 auto s = math::sin(argument);

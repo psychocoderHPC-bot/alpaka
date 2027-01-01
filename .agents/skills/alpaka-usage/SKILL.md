@@ -28,8 +28,15 @@ header-only C++20. Include `<alpaka/alpaka.hpp>` and link the CMake target
 - Use `onAcc::makeIdxMap` inside kernels. Do not hard-code thread/block counts
   or assume a fixed number of threads per block; sequential executors run one
   thread per block.
-- Keep `using namespace alpaka;` out of global namespace in headers. Use it in
-  a function or a local namespace in examples.
+- Keep `using namespace alpaka;` out of global namespace in headers. In a
+  single `.cpp` example either wrap the kernel and using directive in a named
+  namespace or qualify names with `alpaka::`. A `using namespace alpaka;`
+  inside `main()` does not apply to kernel functors defined at global scope.
+  The snippets below assume a using directive is active in the enclosing
+  namespace; if you define a kernel at global scope in a file whose only using
+  directive is inside `main()`, write `alpaka::onAcc::...`,
+  `alpaka::concepts::...`, `alpaka::onHost::...`, and `alpaka::Vec`/`CVec`
+  explicitly.
 - Compile as C++20. Prefer CMake integration over hand-written compile flags.
 
 ## 2. Minimal complete program
@@ -73,8 +80,10 @@ int main()
   `onHost::DeviceSelector{spec}`. Check `selector.getDeviceCount()` or
   `selector.isAvailable()` before `selector.makeDevice(index)`; do not call
   `makeDevice` when the count is zero. `selector.getDeviceProperties(i)` works
-  without creating a device. `onHost::makeHostDevice()` is a shortcut for host
-  CPU device 0.
+  without creating a device; its fields include `warpSize`,
+  `multiProcessorCount`, and the `getName()` method.
+  `device.getDeviceProperties()` returns the properties of that device.
+  `onHost::makeHostDevice()` is a shortcut for host CPU device 0.
 - Executors are tags: `exec::cpuSerial`, `exec::cpuOmpBlocks`,
   `exec::cpuTbbBlocks`, `exec::gpuCuda`, `exec::gpuHip`, `exec::oneApi`,
   `exec::anyExecutor` (pick a suitable enabled executor). `exec::anyExecutor`
@@ -167,17 +176,21 @@ int main()
 struct AddKernel
 {
     ALPAKA_FN_ACC void operator()(
-        onAcc::concepts::Acc auto const& acc,
-        concepts::IMdSpan auto out,
-        concepts::IDataSource auto const& lhs,
-        concepts::IDataSource auto const& rhs) const
+        alpaka::onAcc::concepts::Acc auto const& acc,
+        alpaka::concepts::IMdSpan auto out,
+        alpaka::concepts::IDataSource auto const& lhs,
+        alpaka::concepts::IDataSource auto const& rhs) const
     {
         ALPAKA_ASSERT_ACC(out.getExtents() == lhs.getExtents());
-        for(auto [i] : onAcc::makeIdxMap(acc, onAcc::worker::threadsInGrid, IdxRange{out.getExtents()}))
+        for(auto [i] : alpaka::onAcc::makeIdxMap(
+                acc,
+                alpaka::onAcc::worker::threadsInGrid,
+                alpaka::IdxRange{out.getExtents()}))
             out[i] = lhs[i] + rhs[i];
     }
 };
 
+// in host code (using namespace alpaka; active)
 auto frameSpec = onHost::getFrameSpec(device, exec::anyExecutor, extents);
 queue.enqueue(frameSpec, KernelBundle{AddKernel{}, outBuffer, lhsBuffer, rhsBuffer});
 onHost::wait(queue);
@@ -209,9 +222,11 @@ onHost::wait(queue);
   `onAcc::traverse::tiled` explicitly when reusing a fixed thread/data mapping.
   `onAcc::range::threadsInBlock` and similar lazy ranges describe the current
   worker extent.
-- Raw index queries: `acc.getIdxWithin(onAcc::origin::grid, onAcc::unit::threads)`,
-  `acc.getExtentsOf(...)`; `acc[layer::thread].idx()/count()` and
-  `acc[layer::block].idx()/count()` are available for explicit CUDA-like code.
+- Raw index queries: `acc.getIdxWithin(onAcc::origin::grid, onAcc::unit::threads)`
+  and `acc.getExtentsOf(...)` return `Vec` value(s) matching the accelerator
+  dimensionality (use structured binding `auto [idx] = ...` or `.x()` in 1D).
+  `acc[layer::thread].idx()/count()` and `acc[layer::block].idx()/count()` are
+  available for explicit CUDA-like code and also return vectors, not scalars.
   `onAcc::origin::{grid, block, thread, warp}` and
   `onAcc::unit::{blocks, threads, warps}` are the tag types. Prefer
   `makeIdxMap` over manual index formulas.
@@ -239,10 +254,12 @@ onHost::wait(queue);
   `scope::device`, `scope::system`.
 - Memory fences: `onAcc::memFence(acc, onAcc::scope::device, onAcc::order::release)`
   with orders `acquire`, `release`, `acqRel`.
-- Warp operations: `onAcc::warp::getSize(acc)`, `getLaneIdx(acc)`,
-  `shfl`, `shflDown`, `shflUp`, `shflXor`, `ballot`, `any`, `all`,
-  `activemask`. Use the reported warp size, not a hard-coded 32. All
-  participating lanes must call the operation together.
+- Warp operations: `onAcc::warp::getSize(acc)` (scalar) and
+  `getLaneIdx(acc)`, `shfl`, `shflDown`, `shflUp`, `shflXor`, `ballot`, `any`,
+  `all`, `activemask`. Use the reported warp size, not a hard-coded 32. All
+  participating lanes must call the operation together. Outside a kernel,
+  query the warp size from `device.getDeviceProperties().warpSize` or
+  `selector.getDeviceProperties(i).warpSize`.
 - Math: use `alpaka::math::*` inside and outside kernels, for example
   `math::sin`, `math::cos`, `math::sincos`, `math::pow`, `math::fma`,
   `math::rsqrt`, `math::min`, `math::max`, and constants from
@@ -351,6 +368,12 @@ alpaka_finalize(myApp)
 - Reading uninitialized buffers (allocation does not zero memory).
 - Treating `Vec` dimension order as `[x, y, z]`; it is `[z, y, x]` with `x`
   fastest.
+- Putting `using namespace alpaka;` only inside `main()` while defining kernel
+  functors at global scope; qualify names with `alpaka::` or wrap both in a
+  named namespace.
+- Casting `acc[layer::block].idx()` or `acc[layer::thread].idx()` directly to a
+  scalar; these return one-component `Vec` values in 1D. Use structured
+  binding or `.x()`.
 
 ## 12. Reference files
 
