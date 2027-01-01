@@ -183,11 +183,15 @@ int main()
   `onHost::memset(queue, dst, byteValue, extents)` (byte fill),
   `onHost::fill(queue, dst, value)` (element fill). Source and destination data
   storages must have compatible dimensionality for a copy: a 2D subview is a
-  2D data source even when both extents are 1, and cannot be copied directly
-  from/to a 1D view such as one made from `std::vector`. For a single element
-  in a host-accessible buffer write it directly, or create a matching-shape
-  host buffer/view and copy with an extent. STL vectors and arrays are
-  modeled as host data sources and may be passed directly to `memcpy`; wrap
+  2D data source even when both extents are 1, and `std::vector`/`std::array`
+  are always 1D, so a 2D buffer or subview cannot be copied directly
+  from/to them. For a single element in a host-accessible buffer write it
+  directly, or create a matching-shape host buffer/view and copy with an
+  extent; for multidimensional host data allocate `onHost::allocHost<T>(extents)`
+  with the same vector extents or use `mapToND` on a 1D host container when
+  copying element by element. STL vectors and arrays are
+  modeled as host data sources and may be passed directly to `memcpy` for 1D
+  buffers; wrap
   them with `makeView` when an explicit view is needed or when passing them to
   a kernel or algorithm. `memcpy`, `memset`, and `fill` do not take an executor
   argument; only host algorithms (`transform`, `iota`, `reduce`,
