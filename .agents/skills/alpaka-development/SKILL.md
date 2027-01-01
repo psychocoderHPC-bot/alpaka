@@ -9,13 +9,15 @@ description: Use when developing, fixing, refactoring, documenting, or testing t
 
 This skill covers the library source, not the public API contract. Before you
 inspect or edit any header, test, example, or doc snippet, load and read the
-`alpaka-usage` skill (`.agents/skills/alpaka-usage/SKILL.md` in this
-repository, or `~/.agents/skills/alpaka-usage/SKILL.md` when installed
-globally). It defines the `onHost`/`onAcc` split, buffer and view concepts,
-kernel requirements, queue synchronization, and the public API that library
-changes must preserve. A change to alpaka internals is a change to the usage
-contract. If the usage skill is not available in the current environment, stop
-and report the missing skill instead of guessing the API.
+`alpaka-usage` skill. Both skills are installed together: the file is
+`../alpaka-usage/SKILL.md` relative to this skill's directory (in the alpaka
+repository it is `.agents/skills/alpaka-usage/SKILL.md`). It defines the
+`onHost`/`onAcc` split, buffer and view concepts, kernel requirements, queue
+synchronization, and the public API that library changes must preserve. A
+change to alpaka internals is a change to the usage contract. If the
+`alpaka-usage` skill is not available to your skill loader and the sibling
+path does not exist, stop and report the missing prerequisite skill instead of
+guessing the API.
 
 ## 1. Repository map
 
@@ -272,6 +274,6 @@ Testing rules:
   backend responsibilities, data-storage model, and key files in more detail.
 - `references/testing-and-ci.md` beside this file lists the CMake options,
   presets, Catch2 patterns, sanitizer/header-check usage, and CI configuration.
-- Re-read `alpaka-usage/SKILL.md` whenever a change touches user-facing API or
+- Re-read the `alpaka-usage` skill (`../alpaka-usage/SKILL.md`) whenever a change touches user-facing API or
   semantics. Development work that ignores the usage skill can compile locally
   and still break the public contract.
