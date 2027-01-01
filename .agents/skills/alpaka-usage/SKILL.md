@@ -166,6 +166,14 @@ int main()
 - Events: `auto event = device.makeEvent();`, `queue.enqueue(event);`,
   `queue1.waitFor(event);`, `event.isComplete()`, `onHost::wait(event)`.
   A timing-enabled event can only be enqueued on a timing-enabled queue.
+- Handles and diagnostics: `queue.getDevice()`, `queue.isEmpty()`,
+  `queue.getQueueKind()`, and `device.getNativeHandle()`/`event.getNativeHandle()`
+  are public accessors; `onHost::wait(device)`/`device.wait()` waits for the
+  device's queues. `alpaka::getApi(obj)` returns the API tag of a device/queue/
+  view/buffer; `onHost::getName(objOrTag)` and `onHost::getStaticName(tag)`
+  print runtime/compile-time names for API, device-kind, and executor tags;
+  `onHost::demangledName<T>()`/`onHost::demangledName(obj)` prints C++ type
+  names. Logging a queue/device/executor uses these helpers.
 
 ## 4. Memory, buffers, views
 
@@ -197,7 +205,7 @@ int main()
   compile.
 - Query and access: `buffer.getExtents()`, `onHost::getExtents(x)`,
   `onHost::data(buffer)` or `buffer.data()`, `onHost::getPitches(buffer)`,
-  `onHost::getAlignment(x)`, and `buffer[idx]`. A 1D element access takes a
+  `alpaka::getAlignment(x)`, and `buffer[idx]`. A 1D element access takes a
   scalar or `Vec{idx}`; a multidimensional access takes a matching vector
   index (for example `out[Vec{y, x}]`). Iterate over buffer elements with
   range-for where the element type is a scalar view.
@@ -210,6 +218,40 @@ int main()
   `getView()` before passing a buffer to a kernel is unnecessary. Raw
   `.data()`/`onHost::data` pointers belong only at host/native/SIMD boundaries
   where a pointer is required.
+- Non-owning spans and iterators: `buffer.getMdSpan()`/`view.getMdSpan()` return
+  an `MdSpan` for host helpers and kernel arguments; `view.getConstView()` makes
+  an explicit read-only view. Views/MdSpan are trivially copyable handles;
+  `begin()`/`end()`/`cbegin()`/`cend()` and range-for iterate elements in
+  linearize order (last dimension fastest), and a const view yields const
+  element references. `SharedBuffer` is the concrete owning buffer type
+  (usable with CTAD, e.g. `onHost::SharedBuffer buf = onHost::alloc<T>(...)`);
+  `keepAlive(queue)` extends a buffer's lifetime until queued work finishes,
+  `getUseCount()` reports shared ownership, and `operator bool` reports a valid
+  buffer. `std::span` is supported as a host data source (no API tag; wrap or
+  use a view if an API tag is required).
+- Alignment and pitches: views preserve compile-time alignment
+  (`alpaka::Alignment<N>`, `AutoAligned`) and byte pitches. `makeView` accepts
+  explicit pitches and alignment, e.g.
+  `makeView(api, ptr, extents, pitches, Alignment<N>{})` or
+  `makeView<T, Alignment<N>>(api, ptr, extents, ...)`;
+  `calculatePitchesFromExtents<T>(extents)` computes packed pitches.
+  `Alignment<N>::get<T>()` and `alpaka::getAlignment(x)` query alignment;
+  subviews preserve the parent alignment/pitch contract. Use explicit pitches for non-divisible
+  slices instead of flattening.
+- Device-global memory: declare globals with
+  `ALPAKA_DEVICE_GLOBAL_EXTERN(attributes, dataType, name)` and define with
+  `ALPAKA_DEVICE_GLOBAL(attributes, dataType, name, ...)`; access through
+  `name.get()`. A `name_t` wrapper alias is generated. Attributes may be empty
+  or `inline`/`static`/`const`/`constexpr` except oneAPI AMD only permits empty
+  or `inline`; wrap comma-containing types in parentheses; C-array initializers
+  use nested braces. A multidimensional C-array `.get()` yields an
+  `MdSpanArray` indexed with `Vec`. Host and device instances are separate
+  per-API storages: `name.get()` on host accesses the host instance while
+  kernels access the device instance. Copy with
+  `onHost::memcpy(queue, global, hostContainerOrPtr)` and the reverse; these
+  device-global overloads accept raw host pointers, unlike ordinary buffer/
+  view copies. `fill`/`memset` do not support device globals. CUDA/HIP require
+  relocatable device code (`-rdc=true`) for device-global symbols.
 - Memory operations on a queue support buffers and views:
   `onHost::memcpy(queue, dst, src)` and
   `onHost::memcpy(queue, dst, src, extents)` (partial copy),
@@ -266,6 +308,30 @@ int main()
 - `Simd<T, N>` is for aligned vector data in user code; `Vec` is for indices
   and extents. Actions on `Simd` values use the same arithmetic operators.
 
+- Additional vector helpers: `Vec` provides `eraseBack()`, `rshrink<N>()`,
+  `rshrink<N>(offset)`, `remove<I>()`, `assign<N>(value)`, `rAssign<N>(value)`,
+  and `assign(CVec<indices>, Vec)` for compile-time shape manipulation.
+  Comparisons are element-wise and return a bool `Vec` reducible with
+  `.reduce(std::logical_and{})`/`std::logical_or{}`; scalar-versus-Vec
+  comparisons are allowed. `pCast<T>(v)` performs a shape-preserving cast;
+  `lpCast<T>(v)` is the losslessly-convertible cast. `iotaCVec<T, dim>()` and
+  `fillCVec<T, dim, value>()` build compile-time `CVec`s. `ALPAKA_TYPEOF(x)`
+  deduces a value's type; `GetValueType_t<ALPAKA_TYPEOF(x)>` recovers its
+  scalar element type, and `ALPAKA_TYPEOF(x)::value_type`/`::dim()` are
+  available on vector types.
+- `Simd<T, N>` supports CTAD/list construction (`Simd{1,2,3,4}`), `.width()`,
+  named lane accessors (`x/y/z/w`, `r/g/b/a`, `s0...`), lane indexing (`v[i]`;
+  lane proxy references may need unary `+` for value conversion), reductions
+  (`.sum()`, `.product()`, `.reduce(fn)`), and pack concatenation/repetition
+  construction (`Simd{pack, pack, ...}`). Simd lane order starts at `x == 0`,
+  opposite to `Vec` where `x` is the last dimension. `Simd` alignment is
+  width/type-dependent (can exceed `alignof(T)`), and Simd values are not
+  guaranteed to be portable `constexpr`; use views/alignment for aligned
+  memory. Comparisons yield a `SimdMask`; construct masks with
+  `makeSimdMask<T>(bool...)`, reduce them with `.reduce(std::logical_and{})`,
+  and conditionally assign with `where(mask, simd) = rhs` (also `+=`, `-=`,
+  `*=`, `/=`). `SimdMask` is a public concept (`concepts::SimdMask`).
+
 ## 6. Kernels and launch
 
 ```cpp
@@ -294,9 +360,11 @@ onHost::wait(queue);
 
 - Inputs should take `concepts::IDataSource auto const&` (or
   `IMdSpan auto const&` when writable access is not needed). Writable outputs
-  take `concepts::IMdSpan auto` by value. Use `concepts::Dim<Type, N>` or
-  `requires` clauses to enforce dimensionality and `ALPAKA_ASSERT_ACC` for
-  runtime kernel assertions.
+  take `concepts::IMdSpan auto` by value. The storage concepts accept an
+  optional element type, e.g. `concepts::IMdSpan<float>` or
+  `concepts::IDataSource<int>`; `concepts::IView` is the readable/writable
+  view concept. Use `concepts::Dim<Type, N>` or `requires` clauses to enforce
+  dimensionality and `ALPAKA_ASSERT_ACC` for runtime kernel assertions.
 - The value yielded by `onAcc::makeIdxMap` is an index value with the range
   dimensionality. Use `for(auto idx : ...)` in generic/multidimensional code,
   or bind all components (`auto [z, y, x]` for 3D). A single-name structured
@@ -306,7 +374,12 @@ onHost::wait(queue);
   applies `onHost::makeAccessibleOnAcc` to each argument; a `SharedBuffer`
   argument is converted to a `View` automatically, so passing it directly is
   correct and `.getView()` is not required. The accelerator is supplied by the
-  runtime and is not listed in the bundle.
+  runtime and is not listed in the bundle. `queue.enqueue(frameSpec, Kernel{},
+  args...)` is also valid: the enqueue overload wraps trailing arguments into
+  a `KernelBundle` automatically. User-defined kernel argument types must be
+  trivially copyable; opt in explicitly with
+  `alpaka::trait::IsKernelArgumentTriviallyCopyable<T> = std::true_type` (and
+  `IsKernelTriviallyCopyable<Functor>` for kernel functors when needed).
 - Always prefer `FrameSpec` for kernel launches, including reductions,
   shared-memory kernels, and benchmarks. `onHost::getFrameSpec(device,
   executor, extents)` returns a `FrameSpec` suited to `makeIdxMap`; manual
@@ -352,8 +425,23 @@ onHost::wait(queue);
   `onAcc::worker::linearWarpsInBlock`, `onAcc::worker::linearThreadsInWarp`.
   Traversal defaults to `traverse::flat` (or tiled for 1D ranges); pass
   `onAcc::traverse::tiled` explicitly when reusing a fixed thread/data mapping.
-  `onAcc::range::threadsInBlock` and similar lazy ranges describe the current
-  worker extent.
+  `makeIdxMap` also accepts a layout policy (`onAcc::layout::Optimized` default,
+  or `onAcc::layout::Contiguous`/`Strided`), supports CVec dimension selection
+  on the resulting index container (e.g. `idxMap[CVec<uint32_t, 0u>{}]`), and
+  accepts a runtime `onAcc::WorkerGroup{offsetVec, countVec}` as the worker to
+  partition a range over a chosen group. `onAcc::worker::thread` maps the whole
+  range per thread. `onAcc::range::threadsInBlock` and similar lazy ranges
+  describe the current worker extent; `range.getIdxRange(acc).distance()` gives
+  its length.
+- `IdxRange` accepts `{extents}`, `{begin, end}`, and `{begin, end, stride}`
+  (stride may be per-dimension); `>> n`/`<< n` shift begin/end by an offset
+  while preserving size, and `% n` scales stride. Host-side iteration of
+  `IdxRange` and `meta::ndLoopIncIdx(extents, fn)` are available for N-D loops.
+- Launching with a compile-time `CVec` extent preserves `CVec` inside the
+  kernel: `acc.getExtentsOf(origin, unit)` and `acc[layer::thread].count()`
+  return `CVec` for compile-time frames; `T_Acc::launchedWithFrameSpec()` and
+  `onAcc::warp::getSize<T_Acc>()`/`ALPAKA_TYPEOF(acc)::getWarpSize()` are
+  compile-time queries usable in `static_assert`.
 - Raw index queries: `acc.getIdxWithin(onAcc::origin::grid, onAcc::unit::threads)`
   and `acc.getExtentsOf(...)` return `Vec` value(s) matching the accelerator
   dimensionality (use structured binding `auto [idx] = ...` or `.x()` in 1D).
@@ -383,11 +471,14 @@ onHost::wait(queue);
   kernel is responsible for bounds.
 - Atomics: `onAcc::atomicAdd(acc, &dst, value)` (optional scope argument, for
   example `onAcc::scope::device`), plus `atomicSub`, `atomicMin`, `atomicMax`,
-  `atomicExch`, `atomicCas`, `atomicAnd`, `atomicOr`, `atomicXor`, and
-  `atomicOp<operation::Add>(acc, ptr, value)`. Scopes are `scope::block`,
+  `atomicExch`, `atomicCas`, `atomicAnd`, `atomicOr`, `atomicXor`, `atomicInc`,
+  `atomicDec`, and `atomicOp<operation::Add>(acc, ptr, value)`; operation tags
+  live in `alpaka::operation::*`, and `atomicCas` expects
+  `(compare, value)` and returns the old value. Scopes are `scope::block`,
   `scope::device`, `scope::system`.
 - Memory fences: `onAcc::memFence(acc, onAcc::scope::device, onAcc::order::release)`
-  with orders `acquire`, `release`, `acqRel`.
+  with orders `acquire`, `release`, `acqRel`, `seqCst`, and `relaxed`; order and
+  scope tags can also be passed as values/objects.
 - Warp operations: `onAcc::warp::getSize(acc)` (scalar) and
   `getLaneIdx(acc)`, `shfl`, `shflDown`, `shflUp`, `shflXor`, `ballot`, `any`,
   `all`, `activemask`. Use the reported warp size, not a hard-coded 32. All
@@ -398,78 +489,112 @@ onHost::wait(queue);
   `linearWarpsInBlock`/`linearThreadsInWarp`; do not derive per-warp output
   indices from raw `acc[layer::block].idx()` when launching with `FrameSpec`.
 - Math: use `alpaka::math::*` inside and outside kernels, for example
-  `math::sin`, `math::cos`, `math::sincos`, `math::pow`, `math::fma`,
-  `math::rsqrt`, `math::min`, `math::max`, and constants from
-  `alpaka::math::constants`. Bit intrinsics: `popcount(v)`, `ffs(v)`, `clz(v)`.
+  `math::sin`, `math::cos`, `math::tan`, `math::sincos`, `math::exp`,
+  `math::log`, `math::log2`, `math::log10`, `math::sqrt`, `math::pow`,
+  `math::fma`, `math::rsqrt`, `math::abs`, `math::arg`, `math::conj`,
+  `math::erf`, `math::cbrt`, `math::copysign`, `math::fmod`, `math::remainder`,
+  `math::round`, `math::lround`, `math::llround`, `math::trunc`, `math::atan2`,
+  `math::sinh`/`cosh`/`tanh`/`asinh`/`acosh`/`atanh`, `math::min`, `math::max`,
+  and constants from `alpaka::math::constants` (e.g. `constants::pi`). Math
+  functions accept `concepts::Simd` operands; `alpaka::math::Complex<T>` is
+  the portable complex type. `alpaka::math::*` is ADL-extensible: a free
+  function in the argument's namespace (for example `abs`/`sin`/`sincos`, or
+  `using std::sqrt` in that namespace) is picked up through qualified
+  `alpaka::math::X(x)`. Bit intrinsics: `popcount(v)`, `ffs(v)`, `clz(v)`.
 - Random numbers: construct `rand::engine::Philox4x32x10 engine(seed + threadIdxInGrid);`
-  per thread and use distributions such as
+  or the three-argument constructor `(seed, subsequence, offset)` per thread,
+  and use distributions such as
   `rand::distribution::UniformReal{lo, hi, rand::interval::co}` (interval tags
-  `co`, `oc`, `cc`, `oo`) and
-  `rand::distribution::NormalReal<T>{mean, stdDev}`; call `distribution(engine)`.
-  Never share an engine across threads.
+  `co`, `oc`, `cc`, `oo`; default-constructed `UniformReal<float>` uses [0,1))
+  and `rand::distribution::NormalReal<T>{mean, stdDev}`; call
+  `distribution(engine)`. `rand::engine::Philox4x32x10Vector` returns a
+  4-word vector per call; `rand::concepts::UniformRandomEngine` /
+  `UniformVectorEngine` describe accepted engines. Never share an engine
+  across threads.
 - SIMD algorithm helper: `onAcc::SimdAlgo{onAcc::worker::threadsInGrid}.concurrent(acc, extents, functor, buffers...)`
-  where the functor receives `concepts::SimdPtr` arguments and uses
-  `.load()`.
+  where the functor receives `(acc, SimdPtr...)` (the leading accelerator is
+  optional) and uses `.load()`/assignment. The extent-less overload derives
+  extents from the first buffer; `SimdPtr` supports `.width()`, `.getIdx()`
+  (pack element index), `.load()`, and assignment. `SimdAlgo::transformReduce`
+  (optionally with explicit SIMD width) performs an in-kernel reduction.
+  For SIMD-izable structured user types, specialize `makeSimdized<T_width>(...)`
+  and `alpakaSimdizedInvoke(functor, args...)` through ADL with
+  `concepts::SpecializationOf<MyStruct>` constraints.
+- Boundary/halo iteration: create directions with
+  `makeBoundaryDirIterator<dim>()`/`(halo)`/`(lowerHalo, upperHalo)` or
+  `makeBoundaryDirIterator(view)`, iterate the container
+  (`BoundaryDirectionsContainer`, `.length()`), pass a direction as
+  `concepts::BoundaryDirection auto const& bd` to a kernel, use
+  `onAcc::makeIdxMap(acc, worker, IdxRange{extents}, bd)` to iterate only that
+  boundary region, and `view.getSubView(bd)` to slice it. Interior/core
+  iteration uses `makeCoreBoundaryDirection<dim>()`/`(halo)`/`(lower, upper)`.
 
 ## 8. Host-side algorithms
 
 All algorithms run through a queue, optionally take an executor as the second
-argument, and support multidimensional buffers:
+argument (the scan family always requires it), support multidimensional
+buffers, and accept any `concepts::IDataSource` input, including generators
+(`LinearizedIdxGenerator{extents}` is nD-indexable, exposes `getExtents()`, and
+works with every algorithm, not just `transform`). Results are written through
+`IMdSpan` outputs and synchronized with `onHost::wait(queue)`.
 
 - `onHost::transform(queue, [exec,] out, functor, inputs...)` and
   `onHost::transform(queue, [exec,] out, ScalarFunc{functor}, inputs...)`.
-  The default functor operates on `concepts::Simd` packs; `ScalarFunc` calls it
-  with scalar element values. For stencil access use
-  `StencilFunc{functor}`; the functor receives `concepts::SimdPtr` arguments
-  supporting relative offsets (`in[Vec{-1, 0}].load()`). Pass interior subviews
-  so halo accesses stay in bounds.
-- `onHost::iota<T>(queue, [exec,] startValue, out)` fills with a linear
-  sequence (fastest in the last dimension).
+  The default functor operates on `concepts::Simd` packs; `ScalarFunc` calls a
+  scalar-only functor per lane while memory loads/stores remain vectorized
+  (`math::min`-style non-SIMD functions are the typical reason). For stencil
+  access use `StencilFunc{functor}`; it converts every input to a
+  `concepts::SimdPtr` (supporting relative offsets such as
+  `in[Vec{-1, 0}].load()` and multiple inputs). Pass interior subviews so halo
+  accesses stay in bounds. Output element type may differ from input types
+  (perform the conversion in the functor, e.g. `pCast<OutT>`).
+- Algorithm functors may optionally take `onAcc::concepts::Acc auto const&` as
+  the first parameter (in plain, `ScalarFunc`, and `StencilFunc` forms); a
+  functor must not define both acc and non-acc signatures. On CUDA/HIP avoid
+  generic lambdas as algorithm functors; use typed lambda parameters or named
+  functor structs. Forwarded scalar-wrapper arguments may appear as reference
+  wrappers; convert with unary `+` or `GetValueType_t<ALPAKA_TYPEOF(x)>` when a
+  value is required.
+- `onHost::iota<T>(queue, [exec,] startValue, out0, outOther...)` fills all
+  outputs with the same linear sequence (fastest dimension last); `T` must be a
+  fundamental type convertible to the output value type.
 - `onHost::fill(queue, out, value)` and `onHost::memcpy`/`memset` as above.
 - `onHost::reduce(queue, [exec,] neutralElement, out, binaryOp, inputs...)`
-  writes the result into `out[0]`.
+  writes the result into `out[0]`; allocate `out` with one element.
 - `onHost::transformReduce(queue, [exec,] neutralElement, out, reduceOp, transformOp, inputs...)`.
+  Output value type may differ from input types when `transformOp` widens it
+  (for example `pCast<double>` over `concepts::Simd` inputs).
 - `onHost::concurrent<T>(queue, [exec,] extents, functor, buffers...)` where
-  the functor receives `concepts::SimdPtr` arguments and writes through them
-  (`a = a.load() + b.load();`). Writable `SimdPtr` parameters must be taken by
-  value (`concepts::SimdPtr auto out`, not `concepts::SimdPtr auto const&`);
-  const propagation through spans blocks assignment to a `const&` output.
-  Read-only `SimdPtr` inputs can be taken as `concepts::SimdPtr auto const&`.
-  The same by-value rule applies to writable `IMdSpan` kernel arguments.
-- `onHost::inclusiveScan(queue, exec, out, in)` performs an inclusive scan;
-  the scratch-buffer overload is
-  `onHost::inclusiveScan(queue, exec, tmpBuffer, out, in)` with
-  `tmpBuffer = onHost::alloc<std::byte>(device, onHost::getScanBufferSize<T>(extents))`.
-  In-place scan is `onHost::inclusiveScanInPlace(queue, exec, buffer)`, and the
-  scratch form is
-  `onHost::inclusiveScanInPlace(queue, exec, tmpBuffer, buffer)`. Unlike
-  `transform`, `iota`, `reduce`, `transformReduce`, and `concurrent`, the scan
-  functions always require an explicit executor argument (`exec::cpuSerial`,
-  `exec::anyExecutor`, or another executor); there is no overload that omits
-  the executor.
-- Generators implement the data-source interface and can be passed as inputs.
-  For example `LinearizedIdxGenerator{extents}` supplies linear indices and
-  works with `transform`.
-- Functor signatures used by these algorithms must be callable on the
-  accelerator (`constexpr` is preferred; `ALPAKA_FN_ACC` is also accepted in
-  existing code) and must accept/return the matching SIMD or scalar wrapper
-  types required by the chosen wrapper.
-- For `reduce` and the reduction step of `transformReduce`, the binary
-  reduction functor (`reduceOp`) must handle both scalar and `concepts::Simd`
-  operands and must be usable by the reduction's atomic accumulation.
-  `std::plus{}` has built-in support. A custom `reduceOp` must write a generic
-  `operator()(auto const&, auto const&)` (or equivalent constrained overloads
-  covering scalar and Simd) and provide an ADL-visible overload of
-  `alpaka::onAcc::atomic::alpakaAtomicInvoke(MyReduceFn, onAcc::concepts::Acc auto const& acc, auto* inOut, auto&&... args)`
-  in the functor's namespace (use `auto* inOut, auto&&... args`, not fixed
-  scalar types, because the shared reduction value can be a SIMD pack).
-  `ScalarFunc{...}` does NOT make a scalar-only binary reduction functor work.
-  A complete working pattern is in `references/api-recipes.md`.
-- The element-wise transform functor of `transform` or the transform step of
-  `transformReduce` may operate on `concepts::Simd` packs, or be wrapped in
-  `ScalarFunc{...}` if it accepts plain scalar values. `std::multiplies{}` is
-  suitable as a transform functor; `reduceOp` is normally `std::plus{}` (do not
-  use `std::multiplies{}` as `reduceOp` without providing its atomic invoke).
+  the functor receives `(acc, concepts::SimdPtr...)` (the leading accelerator
+  is optional) and writes through them (`a = a.load() + b.load();`). Writable
+  `SimdPtr` parameters must be taken by value (`concepts::SimdPtr auto out`,
+  not `concepts::SimdPtr auto const&`); const propagation through spans blocks
+  assignment to a `const&` output. Read-only `SimdPtr` inputs can be taken as
+  `concepts::SimdPtr auto const&`. The same by-value rule applies to writable
+  `IMdSpan` kernel arguments.
+- Scan family (every overload requires an explicit executor argument):
+  `onHost::inclusiveScan(queue, exec, out, in)` and
+  `onHost::inclusiveScan(queue, exec, tmpBuffer, out, in)`;
+  `onHost::inclusiveScanInPlace(queue, exec, buffer)` and
+  `onHost::inclusiveScanInPlace(queue, exec, tmpBuffer, buffer)`. The exclusive
+  counterparts are `onHost::exclusiveScan(queue, exec, out, in)` /
+  `(queue, exec, tmpBuffer, out, in)` and
+  `onHost::exclusiveScanInPlace(queue, exec, buffer)` /
+  `(queue, exec, tmpBuffer, buffer)`. Scratch buffers are sized with
+  `onHost::alloc<std::byte>(device, onHost::getScanBufferSize<T>(extents))`.
+  There is no executor-less scan overload.
+- Reduction rules for `reduce`/`transformReduce`: `std::plus{}` has built-in
+  atomic support. A custom `reduceOp` must either handle scalar and
+  `concepts::Simd` operands or be wrapped in `ScalarFunc{...}` (supported for
+  reduce functors too; `ScalarFunc` unwraps to its inner functor before atomic
+  dispatch, so provide the ADL overload for the inner functor type). In the
+  functor's namespace define an unqualified ADL-visible
+  `alpakaAtomicInvoke(MyReduceFn, onAcc::concepts::Acc auto const& acc, auto* inOut, auto&&... args)`
+  (use `auto* inOut, auto&&... args`, not fixed scalar types, because the
+  shared value can be a SIMD pack). An unwrapped functor that cannot accept
+  SIMD packs fails. `std::multiplies{}` is fine as an element-wise transform
+  functor but needs an atomic-invoke overload as a reduceOp. Complete examples
+  are in `references/api-recipes.md`.
 
 ## 9. Extensible function symbols and vendor interop
 
@@ -496,6 +621,21 @@ host support for an operation that is native-only by design.
   that clearly when documenting such an interface. Any backend-specific code
   must remain isolated behind a portable all-API implementation and documented
   as an intentional exception.
+
+- Advanced symbol policies: `ALPAKA_FN_SYMBOL(Name, Fallback, Registration)`
+  accepts `fn::Fallback::{toGeneric, toAlpaka, none}` and
+  `fn::Registration::{none, enforced, ...}`; `fn::api::Alpaka` is the
+  portable pseudo-API fallback spec. Register backend specs with
+  `alpakaFnRegister(Name::Spec<api::X, deviceKind::Y>)`; use
+  `Name::isRegistered(queue)`/`hasRegisteredFallback(...)` for guards. The
+  simple `ALPAKA_FN_SYMBOL(Name);` + generic + `Spec<api,deviceKind>` form is
+  the default and suffices for most code.
+- Native handles and vendor guards: `queue.getNativeHandle()` returns the
+  backend stream/handle (host returns the internal queue id) for vendor
+  library calls; guard optional vendor libraries with macros such as
+  `ALPAKA_HAS_CUB`/`ALPAKA_HAS_HIPCUB`. `queue.enqueueNativeFn` works for the
+  host API too (its native handle is an internal id). Keep these paths behind
+  portable fallbacks and documented backend availability.
 
 ## 10. Building an application
 
@@ -572,16 +712,24 @@ alpaka_finalize(myApp)
 - Taking a device helper parameter as `Device auto const&` and then calling
   `device.makeQueue()`/`device.makeEvent()`; those methods are non-const. Take
   the device handle by value (`Device auto device`) or non-const reference.
-- Wrapping a scalar-only binary reduction functor in `ScalarFunc{...}` for
-  `reduce`/`transformReduce`; `ScalarFunc` is for element-wise transform
-  functors. A custom `reduceOp` must accept scalar and Simd operands and provide
-  an ADL `alpakaAtomicInvoke` overload; use `std::plus{}` when that is enough.
+- Passing an unwrapped scalar-only functor (one that cannot accept a
+  `concepts::Simd` pack) as `reduceOp`; wrap it in `ScalarFunc{...}` if it must
+  be scalar-only, and provide the ADL `alpakaAtomicInvoke` overload for the
+  inner functor type.
 - Using `std::multiplies{}` as the reduction functor of `reduce`/
   `transformReduce` without a matching `alpakaAtomicInvoke` overload; it works
   as an element-wise transform functor, not as a reduction functor.
-- Omitting the executor argument from `inclusiveScan`/`inclusiveScanInPlace`;
-  every scan overload requires an explicit executor, unlike the other host
-  algorithms.
+- Omitting the executor argument from any scan (`inclusiveScan`/
+  `exclusiveScan`/in-place variants); every scan overload requires an explicit
+  executor, unlike the other host algorithms.
+- Flattening or passing raw pointers where Views/MdSpan or buffers are
+  expected; calling `.getView()` before passing a `SharedBuffer` to a kernel
+  is unnecessary, and multidimensional data must keep its pitches/views.
+- Forgetting `getMdSpan()`/`getConstView()`/`keepAlive(queue)` for host helpers,
+  explicit-pitch aligned views, or deferred buffers whose lifetime must outlive
+  queued work.
+- Using `math::min` or another scalar-only operation in a SIMD functor without
+  `ScalarFunc{...}`; use `ScalarFunc` for scalar-only algorithm functors.
 - Using raw `acc[layer::block]`/`acc[layer::thread]` indices with `FrameSpec`
   when the kernel must cover all frames; `FrameSpec` does not guarantee the
   physical block/thread mapping. Use `makeIdxMap` with `FrameSpec`; reserve

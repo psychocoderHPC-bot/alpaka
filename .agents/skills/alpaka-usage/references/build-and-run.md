@@ -107,6 +107,11 @@ libraries.
   everywhere; it allows multiple elements per frame and CPU executors loop
   over them. `ThreadSpec` is only for the rare exact physical thread-control
   kernel.
+- `example/scan` shows block/warp scan implementations, executor/vendor
+  comparisons, `IdxRange` stepping, and optional vendor library paths
+  (`queue.getNativeHandle()`, `ALPAKA_HAS_CUB`/`ALPAKA_HAS_HIPCUB`);
+  `example/vendorApi` shows `ALPAKA_FN_SYMBOL` policies/registration;
+  `example/boundaryIter` shows boundary/halo direction iteration.
 - `docs/snippets/example/*.cpp`: small compilable documentation snippets for
   devices, queues, memory, kernels, shared memory, atomics, synchronization,
   math, events, random, warp, intrinsics, vendor interop, SIMD kernels, and

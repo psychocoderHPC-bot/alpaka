@@ -93,12 +93,46 @@ CI sets:
   ```
 
   `alpaka::test::getDeviceOrSkipTest(cfg)` skips when no device is available;
-  `alpakaTest/deviceHelper.hpp` also provides `getDeviceExecutorOrSkipTest`.
-  Include `<alpakaTest/deviceHelper.hpp>` and the Catch2 headers
-  (`<catch2/catch_test_macros.hpp>`, `<catch2/catch_template_test_macros.hpp>`).
+  `alpakaTest/deviceHelper.hpp` also provides `getDeviceExecutorOrSkipTest`
+  (returns a tuple `(device, executor)`, also accessible with
+  `test::getDevice(deviceExec)` and `test::getExecutor(deviceExec)`) and
+  `getDeviceExecutorOrSkipTest`. `allBackends` accepts `enabledDeviceSpecs`
+  or `enabledApis`. Include `<alpakaTest/deviceHelper.hpp>` and the Catch2
+  headers (`<catch2/catch_test_macros.hpp>`,
+  `<catch2/catch_template_test_macros.hpp>`).
+- Test patterns: use `meta::ndLoopIncIdx(extents, [&](auto idx){ ... })`
+  (`<alpaka/meta/NdLoop.hpp>`) for host-side multidimensional reference loops
+  and validate buffers with matching `Vec` indices rather than flattened
+  offsets. Build type matrices with `meta::CartesianProduct`/`Concatenate`
+  and `TEMPLATE_LIST_TEST_CASE` + `std::apply`; use plain Catch2
+  `TEST_CASE`/`STATIC_REQUIRE` for pure host/compile-time checks
+  (`concepts::AssignableFrom`, `std::constructible_from`, `sizeof`,
+  alignment). `STATIC_REQUIRE(true)` satisfies Catch2 NoAssertions when a
+  test only checks device execution availability.
+- Kernel failure patterns: warp/atomic/race tests commonly pass a writable
+  `IMdSpan<bool>` success flag, have the kernel write `false` on failure
+  (`warpCheck(success, cond)`, `ALPAKA_CHECK(success, expr)`, or atomic
+  exchange), copy the flag back after `wait(queue)`, and assert it on host.
+  `test/unit/warp/utils.hpp` provides `WarpTestBackends`, `warpCheck`,
+  `fullMask`/`evenMask`/`singleBit`; `test/unit/event/eventHelper.hpp` provides
+  `TriggerKernel`, `detectConcurrentQueue`, and
+  `mappedMemTriggerDetection`; `test::executeOnComputeDevice` allocates and
+  launches a bool success buffer for kernel-assertion tests.
+- Compiler/workaround rules: write kernel/algorithm test functors as named
+  structs rather than generic lambdas (CUDA/HIP/nvcc restrictions); keep
+  `std::make_tuple` setup lists inside the test body/case rather than shared
+  helper functions when nvcc is a target; split heavy template instantiations
+  into separate translation units to limit compiler memory; put compiler-ICE
+  regression tests in their own `test/unit/<component>/*.cpp` with a comment
+  naming affected compiler versions, issue number, and required call order.
+  API-dependent expectations may branch on `queue.getApi() != api::host` or
+  gate tests on enabled device specs instead of hard-coding backend lists;
+  SYCL double-precision tests must skip when unsupported.
 - Use `CHECK`/`REQUIRE`/`STATIC_REQUIRE` and `alpaka::test` helpers
   (`mathHelper.hpp`, `testMacros.hpp`) where appropriate. `testMacros.hpp`
-  provides `CHECK_MESSAGE` and `REQUIRE_MESSAGE`.
+  provides `CHECK_MESSAGE` and `REQUIRE_MESSAGE`; `UNSCOPED_INFO` and
+  `onHost::demangledName(...)` label parameterized cases. Avoid function
+  pointers in device test helpers (captureless/typed functors are portable).
 - Tests are compiled only for enabled backends/executors. Do not assume a GPU
   is present; use `SKIP` via the helper. Do not hard-code warp size or thread
   count; query device properties or use `onAcc::makeIdxMap`.

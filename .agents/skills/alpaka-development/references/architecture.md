@@ -99,10 +99,21 @@ matches their allowed execution domain; the tutorial terms chapter
   `IsExecutorSupportedBy`, `IsDeviceSupportedBy`, `GetMaxThreadsPerBlock`,
   `BlockDynSharedMemBytes`, `GetDynSharedMemBytes`, and companions).
 - `algo/` contains the public host algorithms (`transform`, `iota`, `reduce`,
-  `transformReduce`, `concurrent`, `scan`) and their internal kernel
-  implementations in `algo/internal/`.
-- `mem/` contains `SharedBuffer`, standard-container traits (`std::vector`,
-  `std::array` as host data sources), and managed deallocation helpers.
+  `transformReduce`, `concurrent`, inclusive/exclusive `scan`) and their
+  internal kernel implementations in `algo/internal/`. `SimdAlgo` provides
+  accelerator-side `concurrent` and `transformReduce`; `where`/`SimdMask`
+  provide conditional SIMD selection.
+- `fn.hpp` implements extensible function symbols: `ALPAKA_FN_SYMBOL` with
+  optional `fn::Fallback`/`fn::Registration` policies, `fn::api::Alpaka`
+  fallback spec, and `alpakaFnRegister` hooks in addition to the basic
+  generic/`Spec` dispatch.
+- `mem/` contains `SharedBuffer` (reference-counted owning buffer with
+  `keepAlive(queue)`, `getUseCount()`, custom deleter), standard-container
+  traits (`std::vector`, `std::array`, `std::span` as host data sources), and
+  managed deallocation helpers. Alignment/pitch infrastructure lives in
+  `Alignment.hpp`, `DataPitches.hpp`, `View.hpp`, `MdSpan.hpp`, and
+  `MdSpanArray.hpp`; `calculatePitchesFromExtents<T>` and explicit-pitch/
+  `Alignment<N>` view constructors support non-divisible slices.
   `SharedBuffer` owns lifetime-managed memory and `getView()`/`getSubView()`
   expose views preserving extents, pitches, and compile-time alignment; do
   not flatten multidimensional data into linear pointers or pass raw pointers
@@ -128,7 +139,15 @@ matches their allowed execution domain; the tutorial terms chapter
 - `SimdAlgo.hpp`, `internal/SimdConcurrent.hpp`, and
   `internal/SimdTransformReduce.hpp` implement SIMD helper algorithms.
 - `atomic.hpp`, `memFence.hpp`, `memoryOrder.hpp`, `warp.hpp`, `range.hpp`,
-  and `globalMem.hpp` are the public accelerator-side facilities.
+  `BoundaryIter.hpp`, `Simd.hpp`, `SimdMask.hpp`, `where.hpp`, `simdized.hpp`,
+  and `globalMem.hpp` are the public accelerator-side facilities. Device-global
+  memory macros generate per-API host/device instances and wrapper types
+  (`name_t`) with `.get()` access; multidimensional C arrays expose
+  `MdSpanArray`; CUDA/HIP require relocatable device code (`-rdc=true`) and
+  device-global copies use dedicated memcpy overloads accepting host pointers.
+  Boundary iteration uses `makeBoundaryDirIterator`,
+  `makeCoreBoundaryDirection`, `concepts::BoundaryDirection`, and
+  `getSubView(bd)`/`makeIdxMap(..., bd)`.
 
 `include/alpaka/mem/`:
 

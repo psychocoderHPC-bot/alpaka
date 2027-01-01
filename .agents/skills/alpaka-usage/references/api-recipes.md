@@ -456,10 +456,10 @@ onHost::transform(
 onHost::iota<int>(queue, 10, buffer);
 onHost::reduce(queue, 0, resultBuffer, std::plus{}, inputBuffer);
 onHost::transformReduce(queue, 0, resultBuffer, std::plus{}, MultiplyValues{}, input1, input2);
-// reduceOp must be std::plus (or a custom functor accepting scalar and Simd
-// operands with an ADL alpakaAtomicInvoke overload). The transform functor may
-// be a Simd functor or ScalarFunc{a scalar-only functor}; ScalarFunc does not
-// make a scalar-only reduceOp work.
+// reduceOp must be std::plus, a custom functor accepting scalar and Simd
+// operands with an ADL alpakaAtomicInvoke overload, or ScalarFunc{a scalar-only
+// functor} (the ADL overload is written for the inner functor type). The
+// transform functor may be a Simd functor or ScalarFunc{a scalar-only functor}.
 
 // Custom associative reduction functor with ADL atomic invoke:
 namespace user
@@ -594,3 +594,61 @@ queue order, use `queue.enqueueNativeFn([=](auto nativeQueue) { ... });`.
 The native specialization uses `.data()` and contiguous `std::transform`, so
 constrain it to one-dimensional `IMdSpan` outputs/inputs; generators and
 multidimensional views must fall back to the generic transform overload.
+
+
+## Feature recipes added from repository scan
+
+```cpp
+// Device-global memory (host example; CUDA/HIP need -rdc=true for device link).
+ALPAKA_DEVICE_GLOBAL_EXTERN(, uint32_t, globalScalar);
+ALPAKA_DEVICE_GLOBAL(, uint32_t, globalScalar, 43u);
+ALPAKA_DEVICE_GLOBAL(, uint32_t[2][3], global2D, {{9u, 5u}, {6u, 11u, 45u}});
+// In a kernel: globalScalar.get(); global2D.get()[Vec{1u, 2u}];
+// Host copy (accepts raw host pointer/container, unlike regular buffer memcpy):
+// onHost::memcpy(queue, globalScalar, &hostValue);
+// onHost::memcpy(queue, &hostValue, globalScalar);
+
+// Boundary/halo iteration.
+struct BoundaryKernel
+{
+    constexpr void operator()(
+        onAcc::concepts::Acc auto const& acc,
+        concepts::IMdSpan auto const& view,
+        concepts::IMdSpan auto target,
+        concepts::BoundaryDirection auto const& bd) const
+    {
+        for(auto idx : onAcc::makeIdxMap(acc, onAcc::worker::threadsInGrid, IdxRange{view.getExtents()}, bd))
+            target[idx] = view[idx];
+    }
+};
+// constexpr auto directions = makeBoundaryDirIterator<2u>(); // or (halo), (view), (lower, upper)
+// auto core = makeCoreBoundaryDirection<2u>(); // or (halo), (lower, upper)
+// auto boundarySlice = view.getSubView(bd);
+
+// SIMD masks, conditional select, reductions.
+Simd<double, 8> a{1, 2, 3, 4, 5, 6, 7, 8};
+Simd<double, 8> b{8, 7, 6, 5, 4, 3, 2, 1};
+auto mask = a > b;
+auto ref = makeSimdMask<double>(false, false, false, false, true, true, true, true);
+bool same = (mask == ref).reduce(std::logical_and{});
+where(mask, a) = b;          // also +=, -=, *=, /=
+double sum = a.sum();
+double product = a.product();
+
+// Direct launch without KernelBundle and compile-time CVec extents.
+queue.enqueue(frameSpec, MyKernel{}, outBuffer, inputBuffer);
+constexpr auto cExtents = fillCVec<uint32_t, 2u, 4u>();
+auto frameSpecCVec = onHost::FrameSpec{Vec{1u}, cExtents, exec};
+// in kernel: acc.getExtentsOf(onAcc::origin::block, onAcc::unit::threads) is CVec.
+
+// Explicit pitched/aligned view and non-owning span.
+auto pitches = alpaka::calculatePitchesFromExtents<float>(Vec{4u, 8u});
+auto padded = makeView<float, Alignment<16>>(api::host, ptr, Vec{4u, 8u}, pitches);
+auto md = buffer.getMdSpan();
+auto constView = buffer.getConstView();
+auto deferred = onHost::allocDeferred<float>(queue, Vec{4u, 8u});
+deferred.keepAlive(queue);
+
+// Host-side N-D iteration for validation/reference loops.
+meta::ndLoopIncIdx(extents, [&](auto idx) { result[idx] = reference(idx); });
+```

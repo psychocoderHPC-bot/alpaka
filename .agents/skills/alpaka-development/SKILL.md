@@ -93,6 +93,16 @@ guessing the API.
   receive an `onAcc::Acc` built from a `Dict` of layer objects. `KernelBundle`
   enforces trivially copyable kernel functions and arguments and applies
   `onHost::makeAccessibleOnAcc`.
+- Public API building blocks include element-typed storage concepts
+  (`IMdSpan<T>`, `IDataSource<T>`, `IView`), alignment/pitched views,
+  `SharedBuffer::keepAlive`, thread/element-aware `worker::WorkerGroup`,
+  `SimdAlgo`/`SimdMask`/`where`/`simdized`, boundary-direction iteration,
+  device-global memory (`ALPAKA_DEVICE_GLOBAL*` with relocatable-code
+  constraints), and extensible function symbols with `Fallback`/
+  `Registration` policies and `alpakaFnRegister`. Kernel argument/functor
+  types must be trivially copyable; custom types opt in through
+  `trait::IsKernelArgumentTriviallyCopyable`/`IsKernelTriviallyCopyable`.
+  Keep these traits/concepts updated when adding public API.
 - Memory and data storage: `Vec`/`CVec` are index/extent types,
   `Simd` is the aligned data-pack type, `MdSpan`/`View`/`SharedBuffer`
   implement the data-storage hierarchy, and pitches are byte strides. Keep
