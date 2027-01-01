@@ -173,7 +173,8 @@ int main()
   view/buffer; `onHost::getName(objOrTag)` and `onHost::getStaticName(tag)`
   print runtime/compile-time names for API, device-kind, and executor tags;
   `onHost::demangledName<T>()`/`onHost::demangledName(obj)` prints C++ type
-  names. Logging a queue/device/executor uses these helpers.
+  names. API/device-kind/queue-kind tags are not directly streamable; convert
+  them with `onHost::getName(tag)`/`getStaticName(tag)` before printing.
 
 ## 4. Memory, buffers, views
 
@@ -235,8 +236,10 @@ int main()
   `makeView(api, ptr, extents, pitches, Alignment<N>{})` or
   `makeView<T, Alignment<N>>(api, ptr, extents, ...)`;
   `calculatePitchesFromExtents<T>(extents)` computes packed pitches.
-  `Alignment<N>::get<T>()` and `alpaka::getAlignment(x)` query alignment;
-  subviews preserve the parent alignment/pitch contract. Use explicit pitches for non-divisible
+  `Alignment<N>::get<T>()` returns the numeric byte alignment and
+  `alpaka::getAlignment(x)` returns an `Alignment<N>` tag (compare with
+  `ALPAKA_TYPEOF(alpaka::getAlignment(view))::get<T>() >= N`); subviews
+  preserve the parent alignment/pitch contract. Use explicit pitches for non-divisible
   slices instead of flattening.
 - Device-global memory: declare globals with
   `ALPAKA_DEVICE_GLOBAL_EXTERN(attributes, dataType, name)` and define with
@@ -311,9 +314,10 @@ int main()
 - Additional vector helpers: `Vec` provides `eraseBack()`, `rshrink<N>()`,
   `rshrink<N>(offset)`, `remove<I>()`, `assign<N>(value)`, `rAssign<N>(value)`,
   and `assign(CVec<indices>, Vec)` for compile-time shape manipulation.
-  Comparisons are element-wise and return a bool `Vec` reducible with
-  `.reduce(std::logical_and{})`/`std::logical_or{}`; scalar-versus-Vec
-  comparisons are allowed. `pCast<T>(v)` performs a shape-preserving cast;
+  Ordering comparisons (`<`, `<=`, `>`, `>=`) are element-wise and return a
+  bool `Vec` reducible with `.reduce(std::logical_and{})`/`.logical_or{}`;
+  equality (`==`) returns a single `bool`. Scalar-versus-Vec comparisons are
+  allowed. `pCast<T>(v)` performs a shape-preserving cast;
   `lpCast<T>(v)` is the losslessly-convertible cast. `iotaCVec<T, dim>()` and
   `fillCVec<T, dim, value>()` build compile-time `CVec`s. `ALPAKA_TYPEOF(x)`
   deduces a value's type; `GetValueType_t<ALPAKA_TYPEOF(x)>` recovers its
@@ -550,7 +554,9 @@ works with every algorithm, not just `transform`). Results are written through
   (perform the conversion in the functor, e.g. `pCast<OutT>`).
 - Algorithm functors may optionally take `onAcc::concepts::Acc auto const&` as
   the first parameter (in plain, `ScalarFunc`, and `StencilFunc` forms); a
-  functor must not define both acc and non-acc signatures. On CUDA/HIP avoid
+  functor must not define both acc and non-acc signatures. Even with an Acc
+  first parameter, a plain transform functor receives `concepts::Simd` packs;
+  wrap a scalar-only functor in `ScalarFunc{...}` or accept the SIMD pack. On CUDA/HIP avoid
   generic lambdas as algorithm functors; use typed lambda parameters or named
   functor structs. Forwarded scalar-wrapper arguments may appear as reference
   wrappers; convert with unary `+` or `GetValueType_t<ALPAKA_TYPEOF(x)>` when a
@@ -560,7 +566,10 @@ works with every algorithm, not just `transform`). Results are written through
   fundamental type convertible to the output value type.
 - `onHost::fill(queue, out, value)` and `onHost::memcpy`/`memset` as above.
 - `onHost::reduce(queue, [exec,] neutralElement, out, binaryOp, inputs...)`
-  writes the result into `out[0]`; allocate `out` with one element.
+  writes the result into `out[0]`; allocate `out` with one element. The
+  neutral element must be the identity of `binaryOp` and match the output
+  value type (for example `0` for sum, `std::numeric_limits<T>::max()` for
+  min, `std::numeric_limits<T>::min()` for max).
 - `onHost::transformReduce(queue, [exec,] neutralElement, out, reduceOp, transformOp, inputs...)`.
   Output value type may differ from input types when `transformOp` widens it
   (for example `pCast<double>` over `concepts::Simd` inputs).
