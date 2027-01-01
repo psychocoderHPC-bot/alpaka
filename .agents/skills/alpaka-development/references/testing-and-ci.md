@@ -98,12 +98,17 @@ CI sets:
 - Tests are compiled only for enabled backends/executors. Do not assume a GPU
   is present; use `SKIP` via the helper. Do not hard-code warp size or thread
   count; query device properties or use `onAcc::makeIdxMap`.
-- Portability review: for a new kernel/algorithm or example/benchmark, inspect
-  changed sources for `ALPAKA_LANG_CUDA`, `ALPAKA_LANG_HIP`,
-  `ALPAKA_LANG_SYCL`, `ALPAKA_LANG_ONEAPI`, `#if __CUDA_ARCH__`/`__HIP_DEVICE_COMPILE__`,
-  and `Spec<api::...>` kernel specializations. They must be intentional,
-  limited to a backend primitive or vendor interop, and accompanied by a
-  portable fallback. Prefer one generic kernel plus a host-side launch
+- API-parity review: every public feature must work on all supported APIs and
+  device kinds, including `api::host`. Reject changes that only work on CUDA,
+  HIP, oneAPI, or only on GPU devices unless the change is explicitly a narrow
+  native-interaction interface and documents that limitation, for example that
+  a native handle/task interface has no host API meaning. For a new kernel,
+  algorithm, example, or benchmark, inspect changed sources for
+  `ALPAKA_LANG_CUDA`, `ALPAKA_LANG_HIP`, `ALPAKA_LANG_SYCL`,
+  `ALPAKA_LANG_ONEAPI`, `#if __CUDA_ARCH__`/`__HIP_DEVICE_COMPILE__`, and
+  `Spec<api::...>` kernel specializations. They must be intentional, limited
+  to a backend primitive or native interop, and accompanied by a complete
+  portable implementation. Prefer one generic kernel plus a host-side launch
   heuristic based on device properties over separate CUDA/CPU kernels.
 - Add a test in the directory matching the changed component: `algorithm`,
   `atomic`, `block`, `concepts`, `core`, `cvecKernelCall`, `device`,

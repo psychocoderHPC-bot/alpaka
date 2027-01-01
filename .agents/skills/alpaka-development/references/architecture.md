@@ -185,13 +185,25 @@ matches their allowed execution domain; the tutorial terms chapter
 ## Portability rule and launch heuristics
 
 Alpaka's purpose is one heterogeneous implementation across CPU and GPU
-backends. The normal implementation is a single generic kernel (or library
-algorithm) written against `onAcc::concepts::Acc`, `concepts::Simd`,
-`onAcc::makeIdxMap`, and the `onHost` API. Backend-specific kernel bodies,
-`#if ALPAKA_LANG_*` around kernel logic, and `alpakaFnDispatch`
-`Spec<api::X, deviceKind::Y>` kernel specializations are exceptions for vendor
-interoperability or operations with no portable expression; they still need a
-complete portable fallback.
+backends. All public functionality must be available on every supported API
+(`api::host`, CUDA, HIP, oneAPI) and device kind; do not add features that work
+only with CUDA, HIP, oneAPI, or only on GPUs. The normal implementation is a
+single generic kernel (or library algorithm) written against
+`onAcc::concepts::Acc`, `concepts::Simd`, `onAcc::makeIdxMap`, and the
+`onHost` API. Backend-specific kernel bodies, `#if ALPAKA_LANG_*` around kernel
+logic, and `alpakaFnDispatch` `Spec<api::X, deviceKind::Y>` kernel
+specializations are exceptions for vendor interoperability or backend-specific
+optimization; they still need a complete portable implementation that provides
+the same functionality on all APIs.
+
+The library exposes a small number of native-interaction interfaces so users
+can mix native CUDA, HIP, or oneAPI/SYCL code with alpaka: native queue
+tasks/handles (`queue.enqueueNativeFn`, `getNativeHandle`), vendor function
+symbols (`ALPAKA_FN_SYMBOL` / `alpakaFnDispatch` with `Spec<api::...>`
+overloads), and guarded native API calls. Some of these interfaces do not have
+meaning for the host API and must document that availability limitation. Keep
+those interfaces scoped to native interop; they must not be required by a
+general alpaka feature or used to bypass the all-API implementation rule.
 
 Performance portability is handled mainly on the host side by selecting a
 launch configuration. A host heuristic may branch on `device.getDeviceKind()`

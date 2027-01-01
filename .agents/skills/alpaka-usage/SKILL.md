@@ -12,15 +12,19 @@ header-only C++20. Include `<alpaka/alpaka.hpp>` and link the CMake target
 ## 1. Hard rules
 
 - Alpaka exists to write heterogeneous code once. Write one portable kernel
-  and host flow that works for every enabled backend. In principle every
-  computation can be expressed with the alpaka API, so avoid backend-specific
-  kernel implementations: do not write CUDA/HIP/SYCL/CPU-specific kernel
-  bodies, do not guard kernel bodies with `ALPAKA_LANG_*`, and do not create
-  per-API `alpakaFnDispatch` kernel specializations. Tuning belongs in the
-  host-side launch configuration (the `FrameSpec`/executor heuristic), not in
-  a second kernel implementation. Section 9 documents the narrow extension
-  mechanism for vendor interoperability when alpaka truly lacks a portable
-  operation; it is not the default way to write a kernel.
+  and host flow that works for every enabled backend. All functionality must
+  work on every supported API (`api::host`, CUDA, HIP, oneAPI) and device kind;
+  do not design or rely on features that work only with CUDA, HIP, or oneAPI.
+  In principle every computation can be expressed with the alpaka API, so
+  avoid backend-specific kernel implementations: do not write
+  CUDA/HIP/SYCL/CPU-specific kernel bodies, do not guard kernel bodies with
+  `ALPAKA_LANG_*`, and do not create per-API `alpakaFnDispatch` kernel
+  specializations. Tuning belongs in the host-side launch configuration (the
+  `FrameSpec`/executor heuristic), not in a second kernel implementation.
+  Section 9 documents the small set of native-interaction interfaces for
+  mixing native CUDA/HIP/oneAPI code with alpaka when truly needed; some of
+  those interfaces do not work with the host API and are not the default way
+  to write a kernel or a general feature.
 - Host code is in `alpaka::onHost::*`. Kernel code is in `alpaka::onAcc::*` or
   in `alpaka::*` helpers usable in both domains. Never call `onHost` functions
   from a kernel. The namespace tells you where an object or function is
@@ -404,12 +408,13 @@ argument, and support multidimensional buffers:
 
 ## 9. Extensible function symbols and vendor interop
 
-Use this mechanism for vendor interoperability at host/library boundaries or
-for an operation that cannot be expressed with the portable alpaka API. It is
-not a route to maintain separate CUDA, HIP, SYCL, or CPU kernels: a generic
-fallback is mandatory, and a backend specialization requires evidence that
-the portable path cannot express the operation or cannot be tuned through the
-launch configuration.
+The native-interaction interfaces are few and exist to mix native CUDA/HIP/oneAPI
+code with alpaka. Use them only for vendor interoperability at host/library
+boundaries or for a backend optimization behind a portable implementation, not
+to make a general feature API-specific. A generic fallback that works on all
+APIs (including `api::host`) is mandatory. Some native-interaction interfaces
+do not map to the host API; document that limitation explicitly and never claim
+host support for an operation that is native-only by design.
 
 - Define a dispatched function with `ALPAKA_FN_SYMBOL(Name);` and overloads
   named `alpakaFnDispatch(Name, args...)` in the same namespace. A generic
@@ -422,8 +427,10 @@ launch configuration.
   handle/ID is passed by alpaka). Inside a kernel, native API code must be
   guarded by `ALPAKA_LANG_CUDA`, `ALPAKA_LANG_HIP`, or `ALPAKA_LANG_SYCL` /
   `ALPAKA_LANG_ONEAPI`. Do not let unguarded native calls reach other backends.
-  Any such backend-specific code must remain isolated behind a portable
-  fallback and documented as an intentional exception.
+  Native queue tasks/handles may have no meaningful host API behavior; state
+  that clearly when documenting such an interface. Any backend-specific code
+  must remain isolated behind a portable all-API implementation and documented
+  as an intentional exception.
 
 ## 10. Building an application
 

@@ -158,6 +158,18 @@ guessing the API.
   block/warp synchronization, alignment and pitches, signed/unsigned index
   conversions, SIMD lane behavior, and sequential-executor behavior (`cpuSerial`
   runs one thread per block; `onAcc::warp` size can be 1 on host).
+- API parity is a hard requirement: every public feature must work on all
+  supported APIs (`api::host`, CUDA, HIP, oneAPI) and device kinds, with host
+  CPU included. Do not add functionality that runs only on CUDA, HIP, or
+  oneAPI, or only on GPUs. If an API/backend cannot implement a specialized
+  path, the generic portable path must still provide the same functionality.
+  There are only a few narrow native-interaction interfaces for mixing native
+  CUDA/alpaka, HIP/alpaka, or oneAPI/alpaka code (native queue tasks/handles,
+  vendor function symbols with `Spec<api::X, deviceKind::Y>` overloads, and
+  guarded native API calls). Some of these interfaces legitimately do not work
+  with the host API; document that limitation and keep the interface scoped to
+  native interop. Never use a native-interaction interface as the only
+  implementation of a general feature.
 - Keep code single-source and heterogeneous. New user-facing kernels and
   algorithms must be generic over `onAcc::concepts::Acc` and the API tags; do
   not add backend-specific kernel bodies, `#if ALPAKA_LANG_*` kernel logic, or
@@ -251,8 +263,11 @@ Testing rules:
   all backend implementations, generic fallback, unit tests, doc snippet and
   tutorial text if user-facing, and `include/alpaka/alpaka.hpp` includes for
   new public headers. Verify host preset and docs target. Confirm the new API
-  can be used from one generic kernel or algorithm and does not force users to
-  write backend-specific kernels.
+  works on all APIs including `api::host` (no CUDA-only, HIP-only, oneAPI-only,
+  or GPU-only feature), can be used from one generic kernel or algorithm, and
+  does not force users to write backend-specific kernels. If the change is a
+  native-interaction interface, document its API availability, including when
+  it cannot work with the host API.
 - **Backend bug fix:** first determine whether the generic path or the
   backend's host-side primitive/launch path is wrong; prefer fixing the shared
   generic implementation so all backends benefit. Only guard truly hardware-
