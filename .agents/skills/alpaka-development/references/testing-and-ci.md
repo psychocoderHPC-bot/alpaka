@@ -10,7 +10,7 @@ Presets are defined in `CMakePresets.json` and build into `build/<preset>`.
 cmake --list-presets
 cmake --preset rel-host-cpu-gcc
 cmake --build --preset rel-host-cpu-gcc --parallel
-ctest --preset rel-host-cpu-gcc --output-on-failure
+ctest --preset rel-host-cpu-gcc --output-on-failure --no-tests=error
 ```
 
 Useful presets:
@@ -73,8 +73,12 @@ CI sets:
 
 - Tests use Catch2 v3 (`Catch2::Catch2WithMain`). Each `.cpp` file under
   `test/unit/**/` becomes its own executable named
-  `unit_test_<test-folder>_<file-stem>`, with tests discovered by
-  `catch_discover_tests` and run with `-w NoAssertions`.
+  `unit_test_<test-folder>_<file-stem>`, with test cases discovered
+  individually by `catch_discover_tests` and run with `-w NoAssertions`.
+  CTest's `-R` filter matches the discovered Catch2 test-case names, not the
+  executable/target name; use `ctest -N` to list names, run the built
+  executable directly for all cases in a file, and pass `--no-tests=error`
+  so an empty filter is never reported as success.
 - Backend-agnostic tests use `TEMPLATE_LIST_TEST_CASE` with a backend list:
 
   ```cpp
@@ -141,7 +145,8 @@ CI sets:
 - `-Dalpaka_CLANG_TIDY=ON` enables clang-tidy checks through
   `clangTidy/CMakeLists.txt` and `.clang-tidy`.
 - Sanitizer presets configure ASAN/TSAN/LSAN/UBSAN with suppressions in
-  `sanitizer/`. Run the relevant `ctest` after building.
+  `sanitizer/`. Run the relevant `ctest --output-on-failure --no-tests=error`
+  after building.
 - `alpaka_COMPILE_PEDANTIC=ON` adds strict warning flags used by CI.
 
 ## Pre-commit and formatting

@@ -62,7 +62,7 @@ Presets are defined in `CMakePresets.json` (list them with
 ```bash
 cmake --preset rel-host-cpu-gcc
 cmake --build --preset rel-host-cpu-gcc
-ctest --preset rel-host-cpu-gcc
+ctest --preset rel-host-cpu-gcc --no-tests=error
 ```
 
 The host CPU preset configures Release builds with OpenMP support and enables
@@ -78,7 +78,7 @@ cmake --build build/host --parallel -t vectorAdd
 ./build/host/example/vectorAdd/vectorAdd
 ```
 
-Build and run all tests with `ctest --test-dir build/host --output-on-failure`;
+Build and run all tests with `ctest --test-dir build/host --output-on-failure --no-tests=error`;
 debug/sanitizer presets are named `dbg-host-cpu-gcc`,
 `dbg-host-cpu-gcc-asan`, `dbg-host-cpu-gcc-tsan`, `dbg-host-cpu-gcc-lsan`,
 `dbg-host-cpu-gcc-ubsan`, and equivalent clang/CUDA/HIP/oneAPI presets.

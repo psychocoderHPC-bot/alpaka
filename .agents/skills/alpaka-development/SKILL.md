@@ -200,7 +200,7 @@ All CMake builds are out-of-source and need CMake >= 3.25. The presets in
 cmake --list-presets
 cmake --preset rel-host-cpu-gcc
 cmake --build --preset rel-host-cpu-gcc --parallel
-ctest --preset rel-host-cpu-gcc --output-on-failure
+ctest --preset rel-host-cpu-gcc --output-on-failure --no-tests=error
 ```
 
 The `rel-host-cpu-gcc` and `rel-host-cpu-clang` presets inherit the default
@@ -217,7 +217,12 @@ Targeted validation:
 ```bash
 # Build one unit test executable; naming is unit_test_<test-folder>_<file-stem>
 cmake --build build/rel-host-cpu-gcc --target unit_test_mem_alloc --parallel
-ctest --test-dir build/rel-host-cpu-gcc -R '^unit_test_mem_alloc' --output-on-failure
+./build/rel-host-cpu-gcc/test/unit_test_mem_alloc
+# Catch2 tests are registered individually by catch_discover_tests, so -R
+# matches Catch2 test-case names, not the executable/target name. List names
+# first, then select with a pattern; --no-tests=error rejects empty selection.
+ctest --test-dir build/rel-host-cpu-gcc -N
+ctest --test-dir build/rel-host-cpu-gcc -R '<discovered-test-name-pattern>' --output-on-failure --no-tests=error
 
 # Example or doc snippet target
 cmake --build build/rel-host-cpu-gcc --target vectorAdd --parallel

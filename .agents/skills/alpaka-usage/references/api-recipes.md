@@ -83,7 +83,8 @@ auto deviceView = deviceBuffer.getView();
 
 onHost::fill(queue, hostBuffer, 0.f);
 onHost::memcpy(queue, deviceBuffer, hostBuffer);
-onHost::memcpy(queue, hostBuffer, deviceView.getSubView(Vec{0u, 0u}, Vec{4u, 4u}));
+auto hostSub = hostBuffer.getSubView(Vec{0u, 0u}, Vec{4u, 4u});
+onHost::memcpy(queue, hostSub, deviceView.getSubView(Vec{0u, 0u}, Vec{4u, 4u}));
 onHost::memset(queue, deviceBuffer, 0x00, Vec{2u, 2u}); // partial byte fill
 onHost::wait(queue);
 
@@ -484,10 +485,13 @@ onHost::inclusiveScan(queue, exec::cpuSerial, tmp, outputBuffer, inputBuffer);
 
 The `concurrent` functor receives `concepts::SimdPtr` arguments and writes
 through them (`a = a.load() + b.load();`). `inclusiveScan` has an overload
-without scratch storage: `onHost::inclusiveScan(queue, [exec,] out, in)`, and
+without scratch storage: `onHost::inclusiveScan(queue, exec, out, in)`, and
 the scratch-buffer form above; in-place scan is
-`onHost::inclusiveScanInPlace(queue, [exec,] buffer)`. `fill`, `memcpy`, and
-`memset` do not take an executor argument.
+`onHost::inclusiveScanInPlace(queue, exec, buffer)`, with scratch form
+`onHost::inclusiveScanInPlace(queue, exec, tmpBuffer, buffer)`. Every scan
+overload requires an explicit executor argument (there is no executor-less
+scan overload). `fill`, `memcpy`, and `memset` do not take an executor
+argument.
 
 ## Kernel function symbol and vendor interop
 
@@ -552,8 +556,11 @@ namespace affine
             ALPAKA_FORWARD(input));
     }
 
-    // Optional host-CPU specialization using a native queue task.
-    template<typename T_Queue, concepts::IMdSpan T_Output, concepts::IDataSource T_Input>
+    // Host-CPU specialization using a native queue task. It is restricted to
+    // 1D memory-backed spans because it accesses .data() and calls contiguous
+    // std::transform. Multidimensional inputs and generators use the generic
+    // fallback overload through normal overload resolution.
+    template<typename T_Queue, concepts::IMdSpan T_Output, concepts::IMdSpan T_Input>
     constexpr void alpakaFnDispatch(
         AffineTransform::Spec<api::Host, deviceKind::Cpu>,
         T_Queue&& queue,
@@ -561,6 +568,7 @@ namespace affine
         float scale,
         float shift,
         T_Input&& input)
+        requires(concepts::Dim<ALPAKA_TYPEOF(input), 1u> && concepts::Dim<ALPAKA_TYPEOF(output), 1u>)
     {
         auto outPtr = output.data();
         auto inPtr = input.data();
@@ -579,3 +587,6 @@ Use a named constrained template parameter such as
 when arguments are forwarded or their types must be named. There is no public
 `onHost::concepts::Queue`; do not invent one. To enqueue native code inside a
 queue order, use `queue.enqueueNativeFn([=](auto nativeQueue) { ... });`.
+The native specialization uses `.data()` and contiguous `std::transform`, so
+constrain it to one-dimensional `IMdSpan` outputs/inputs; generators and
+multidimensional views must fall back to the generic transform overload.

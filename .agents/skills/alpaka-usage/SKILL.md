@@ -144,10 +144,16 @@ int main()
   timing with `device.makeQueue(queueKind::nonBlocking, timing::enabled)` and
   time with `device.makeEvent(timing::enabled)` plus
   `onHost::getElapsedTime(start, end)`.
-- Host tasks: `queue.enqueueHostFn(fn)` and
-  `queue.enqueueHostFnDeferred(fn)`. Synchronize a queue with
-  `onHost::wait(queue)`; a queue is a handle and its destruction waits for its
-  work.
+- Host tasks: `queue.enqueueHostFn(fn)` runs as an in-order host task and is
+  synchronized by `onHost::wait(queue)`. `queue.enqueueHostFnDeferred(fn)`
+  submits an asynchronous host callback: it starts after preceding queue work
+  but may run concurrently with later queue tasks, and it is NOT synchronized
+  by `onHost::wait(queue)`. Capture deferred-task inputs by value and manage
+  completion and object lifetime separately (for example with your own
+  atomic/condition variable or event); do not capture the queue itself or a
+  view whose destructor may block, which can deadlock. Synchronize ordinary
+  queue work with `onHost::wait(queue)`; a queue is a handle and its
+  destruction waits for its queued work.
 - Events: `auto event = device.makeEvent();`, `queue.enqueue(event);`,
   `queue1.waitFor(event);`, `event.isComplete()`, `onHost::wait(event)`.
   A timing-enabled event can only be enqueued on a timing-enabled queue.
@@ -195,7 +201,11 @@ int main()
   expect data-storage objects (buffers, views, STL containers); to copy
   to/from a raw pointer, first create a non-owning view with
   `makeView(api::host, ptr, extents)` instead of passing the pointer directly.
-  Source and destination data storages must have compatible dimensionality for a copy: a 2D subview is a
+  When no explicit extent is passed, `memcpy`/`memset` operate on the
+  destination's extents; to copy a smaller source slice into a larger
+  destination, either pass explicit extents matching the source or use a
+  destination subview with matching extents. Source and destination data
+  storages must have compatible dimensionality for a copy: a 2D subview is a
   2D data source even when both extents are 1, and `std::vector`/`std::array`
   are always 1D, so a 2D buffer or subview cannot be copied directly
   from/to them. For a single element in a host-accessible buffer write it
