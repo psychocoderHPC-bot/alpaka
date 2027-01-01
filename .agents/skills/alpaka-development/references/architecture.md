@@ -17,9 +17,12 @@ random, logging, and concepts.
 
 Keep this boundary strict in library code. A function reachable from a kernel
 must not call host-only APIs (filesystem, exceptions from backend SDKs, host
-memory allocation, throwing host-only containers). Host helpers shared with
-device code need `ALPAKA_FN_HOST_ACC`; accelerator-only helpers use
-`ALPAKA_FN_ACC`; host-only code uses `ALPAKA_FN_HOST`.
+memory allocation, throwing host-only containers). Write host-and-device
+helpers and kernel functors as `constexpr`; supported compilers treat
+`constexpr` as host-device callable, so explicit `ALPAKA_FN_ACC` or
+`ALPAKA_FN_HOST_ACC` is normally unnecessary. Use `ALPAKA_FN_HOST_ACC` only in
+the rare non-constexpr cases (declarations or backend primitive wrappers) and
+`ALPAKA_FN_HOST` for host-only code.
 
 ## API and backend layout
 

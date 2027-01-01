@@ -24,9 +24,15 @@ header-only C++20. Include `<alpaka/alpaka.hpp>` and link the CMake target
 - Host code is in `alpaka::onHost::*`. Kernel code is in `alpaka::onAcc::*` or
   in `alpaka::*` helpers usable in both domains. Never call `onHost` functions
   from a kernel.
-- Every function called on the accelerator, including kernel functors and
-  helpers they call, must be marked `ALPAKA_FN_ACC` (or `ALPAKA_FN_HOST_ACC`
-  when shared by host and device). Host-only helpers use `ALPAKA_FN_HOST`.
+- Prefer `constexpr` for functions callable on the accelerator, including
+  kernel `operator()` bodies, helpers they call, and algorithm functors.
+  Supported compilers treat `constexpr` functions as host-device callable
+  automatically, so use `constexpr` instead of `ALPAKA_FN_ACC` or
+  `ALPAKA_FN_HOST_ACC`. Explicit `ALPAKA_FN_HOST_ACC` is only rarely required
+  when a function cannot be `constexpr` (for example a declaration or a
+  non-constexpr backend primitive wrapper). `ALPAKA_FN_ACC` remains supported
+  in existing code, but do not add these attributes where `constexpr` works.
+  Host-only helpers use `ALPAKA_FN_HOST`.
 - A kernel is a function object whose `operator()` is `const`, returns `void`,
   takes `onAcc::concepts::Acc auto const& acc` as its first parameter, and is
   trivially copyable. Kernel arguments are passed by value and must be
@@ -201,7 +207,7 @@ int main()
 ```cpp
 struct AddKernel
 {
-    ALPAKA_FN_ACC void operator()(
+    constexpr void operator()(
         alpaka::onAcc::concepts::Acc auto const& acc,
         alpaka::concepts::IMdSpan auto out,
         alpaka::concepts::IDataSource auto const& lhs,
@@ -341,9 +347,10 @@ argument, and support multidimensional buffers:
 - Generators implement the data-source interface and can be passed as inputs.
   For example `LinearizedIdxGenerator{extents}` supplies linear indices and
   works with `transform`.
-- Functor signatures used by these algorithms must be `ALPAKA_FN_ACC` and
-  accept/return the matching SIMD or scalar wrapper types required by the
-  chosen wrapper. In particular, the binary reduction functor of `reduce` and
+- Functor signatures used by these algorithms must be callable on the
+  accelerator (`constexpr` is preferred; `ALPAKA_FN_ACC` is also accepted in
+  existing code) and must accept/return the matching SIMD or scalar wrapper
+  types required by the chosen wrapper. In particular, the binary reduction functor of `reduce` and
   `transformReduce` is invoked on `concepts::Simd` packs by default: use
   `std::plus{}`/`std::multiplies{}`, write a generic
   `operator()(concepts::Simd auto const&, concepts::Simd auto const&)`, or
@@ -427,6 +434,10 @@ alpaka_finalize(myApp)
   kernel logic) when one generic alpaka kernel plus a host-side launch
   heuristic would do the job. Specialize launch shape/tuning first, not the
   algorithm.
+- Marking every accelerator-callable function with `ALPAKA_FN_ACC` or
+  `ALPAKA_FN_HOST_ACC` instead of `constexpr`. Supported compilers treat
+  `constexpr` as host-device callable; explicit `ALPAKA_FN_HOST_ACC` is only
+  needed in rare non-constexpr cases.
 - Treating `Vec` dimension order as `[x, y, z]`; it is `[z, y, x]` with `x`
   fastest.
 - Passing `uint32_t` vectors to `getSubView`/partial operations on a view over

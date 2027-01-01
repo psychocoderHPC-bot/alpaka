@@ -111,11 +111,15 @@ and report the missing skill instead of guessing the API.
 - Include alpaka headers with the project's quote style (`"alpaka/..."`), and
   standard/third-party headers with angle brackets. Keep include order close
   to neighboring files.
-- Function attributes matter for portability:
-  - `ALPAKA_FN_ACC`: callable on host and accelerator (kernel entry points
-    and device helpers);
-  - `ALPAKA_FN_HOST_ACC`: callable from both sides, needed on constexpr
-    helpers reached from device code;
+- Function attributes and `constexpr` matter for portability:
+  - Use `constexpr` for functions callable from both host and accelerator,
+    including kernel functors and helpers. Supported compilers treat
+    `constexpr` as host-device callable automatically; prefer `constexpr`
+    instead of `ALPAKA_FN_ACC` or `ALPAKA_FN_HOST_ACC` in new code.
+  - `ALPAKA_FN_HOST_ACC` is only rarely required when a function cannot be
+    `constexpr` (for example declarations without a constexpr definition or
+    non-constexpr backend primitive wrappers). `ALPAKA_FN_ACC` remains valid
+    in existing code but should not replace `constexpr` in new code.
   - `ALPAKA_FN_HOST`: host-only;
   - `ALPAKA_FN_DG`: deduction guides usable in kernels;
   - `ALPAKA_FN_EXTERN`: functions exported across translation units (required

@@ -114,7 +114,7 @@ that go out of scope while work is still queued, call
 ```cpp
 struct VectorAddKernel
 {
-    ALPAKA_FN_ACC void operator()(
+    constexpr void operator()(
         onAcc::concepts::Acc auto const& acc,
         concepts::IMdSpan auto out,
         concepts::IDataSource auto const& lhs,
@@ -148,7 +148,7 @@ with the resulting vector:
 ```cpp
 struct FivePointAverageKernel
 {
-    ALPAKA_FN_ACC void operator()(
+    constexpr void operator()(
         onAcc::concepts::Acc auto const& acc,
         concepts::IMdSpan auto out,
         concepts::IDataSource auto const& in) const
@@ -176,7 +176,7 @@ Static shared memory requires compile-time `CVec` extents and a unique id:
 ```cpp
 struct ReverseChunkKernel
 {
-    ALPAKA_FN_ACC void operator()(
+    constexpr void operator()(
         onAcc::concepts::Acc auto const& acc,
         concepts::IMdSpan auto out,
         concepts::IDataSource auto const& in,
@@ -222,7 +222,7 @@ struct DynamicReverseKernel
 {
     uint32_t dynSharedMemBytes;
 
-    ALPAKA_FN_ACC void operator()(
+    constexpr void operator()(
         onAcc::concepts::Acc auto const& acc,
         concepts::IMdSpan auto out,
         concepts::IDataSource auto const& in,
@@ -262,7 +262,7 @@ namespace alpaka::onHost::trait
 ```cpp
 struct HistogramKernel
 {
-    ALPAKA_FN_ACC void operator()(
+    constexpr void operator()(
         onAcc::concepts::Acc auto const& acc,
         concepts::IDataSource auto const& input,
         concepts::IMdSpan auto bins) const
@@ -314,7 +314,7 @@ auto z = clz(value);
 ```cpp
 struct UniformRandomKernel
 {
-    ALPAKA_FN_ACC void operator()(onAcc::concepts::Acc auto const& acc, concepts::IMdSpan auto out, uint32_t seed)
+    constexpr void operator()(onAcc::concepts::Acc auto const& acc, concepts::IMdSpan auto out, uint32_t seed)
         const
     {
         auto const [threadIdxInGrid] = acc.getIdxWithin(onAcc::origin::grid, onAcc::unit::threads);
@@ -415,11 +415,11 @@ auto elapsed = onHost::getElapsedTime(start, end); // std::chrono::duration<doub
 // transform: default functor gets SIMD packs; scalar functor uses ScalarFunc
 struct SquareSimd
 {
-    ALPAKA_FN_ACC auto operator()(concepts::Simd auto const& v) const { return v * v; }
+    constexpr auto operator()(concepts::Simd auto const& v) const { return v * v; }
 };
 struct SquareScalar
 {
-    ALPAKA_FN_ACC auto operator()(int const& v) const -> float { return static_cast<float>(v * v); }
+    constexpr auto operator()(int const& v) const -> float { return static_cast<float>(v * v); }
 };
 
 onHost::transform(queue, out, SquareSimd{}, in);                 // default executor
@@ -429,7 +429,7 @@ onHost::transform(queue, out, ScalarFunc{SquareScalar{}}, in);
 // stencil functor receives SimdPtr; pass interior subviews for halo safety
 struct SumNeighbors
 {
-    ALPAKA_FN_ACC auto operator()(concepts::SimdPtr auto const& in) const
+    constexpr auto operator()(concepts::SimdPtr auto const& in) const
     {
         using ResultType = ALPAKA_TYPEOF(in.load());
         using Idx = typename ALPAKA_TYPEOF(in)::IdxType;
@@ -473,7 +473,7 @@ namespace tutorial
 {
     ALPAKA_FN_SYMBOL(VectorAdd);
 
-    ALPAKA_FN_ACC void alpakaFnDispatch(
+    constexpr void alpakaFnDispatch(
         VectorAdd,
         onAcc::concepts::Acc auto const& acc,
         concepts::IMdSpan auto out,
