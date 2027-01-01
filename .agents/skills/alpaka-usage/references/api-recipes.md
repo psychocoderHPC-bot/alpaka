@@ -330,6 +330,59 @@ struct UniformRandomKernel
 `rand::distribution::NormalReal<float>{mean, stdDev}` provides a normal
 distribution. Seed each thread from the base seed plus its global thread index.
 
+## Portable kernels with host-side launch heuristics
+
+Keep the kernel body backend-neutral. If performance needs tuning, select the
+launch shape on the host from device properties instead of writing a separate
+CUDA or CPU kernel. The BLAKE3 benchmark in the bot fork PR #30 follows this
+pattern: one generic `SimdAlgo` kernel is used on every backend, and a host
+`chooseFrameShape(...)` helper inspects `device.getDeviceKind()` and
+`device.getDeviceProperties()` (`warpSize`, `multiProcessorCount`,
+`maxThreadsPerBlock`) to choose a `FrameSpec`.
+
+A simplified illustration (tune the constants to the measured workload):
+
+```cpp
+auto chooseFrameSpec(
+    onHost::concepts::Device auto const& device,
+    std::uint64_t jobs,
+    std::uint32_t elementsPerCall,
+    alpaka::concepts::Executor auto const exec)
+{
+    using namespace alpaka;
+    auto const props = device.getDeviceProperties();
+    std::uint64_t const workers = std::max<std::uint64_t>(
+        1ull,
+        (jobs + elementsPerCall - 1ull) / std::max<std::uint32_t>(1u, elementsPerCall));
+    std::uint32_t blocks = 1u;
+    std::uint32_t threads = 1u;
+
+    if constexpr(
+        std::same_as<ALPAKA_TYPEOF(device.getDeviceKind()), deviceKind::Cpu>
+        || std::same_as<ALPAKA_TYPEOF(device.getDeviceKind()), deviceKind::NumaCpu>)
+    {
+        std::uint32_t const cores = props.multiProcessorCount ? props.multiProcessorCount : 1u;
+        blocks = static_cast<std::uint32_t>(std::min<std::uint64_t>(workers, cores));
+    }
+    else
+    {
+        std::uint32_t const maxThreads = props.maxThreadsPerBlock ? props.maxThreadsPerBlock : 256u;
+        std::uint32_t const warp = props.warpSize ? props.warpSize : 1u;
+        threads = std::max(1u, std::min(maxThreads, warp));
+        std::uint64_t const wantedBlocks = std::max<std::uint64_t>(1ull, workers / threads);
+        blocks = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(wantedBlocks, std::numeric_limits<std::uint32_t>::max()));
+    }
+    return onHost::FrameSpec{blocks, threads, exec};
+}
+```
+
+Include `<algorithm>`, `<concepts>`, and `<limits>` when using the snippet.
+The important rule is that only this host heuristic branches on device kind;
+the kernel still uses one `onAcc::makeIdxMap`/`SimdAlgo` implementation for all
+backends. Prefer `onHost::getFrameSpec` for untuned code before adding a custom
+heuristic.
+
 ## Events and timing
 
 ```cpp

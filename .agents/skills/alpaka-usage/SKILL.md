@@ -11,6 +11,16 @@ header-only C++20. Include `<alpaka/alpaka.hpp>` and link the CMake target
 
 ## 1. Hard rules
 
+- Alpaka exists to write heterogeneous code once. Write one portable kernel
+  and host flow that works for every enabled backend. In principle every
+  computation can be expressed with the alpaka API, so avoid backend-specific
+  kernel implementations: do not write CUDA/HIP/SYCL/CPU-specific kernel
+  bodies, do not guard kernel bodies with `ALPAKA_LANG_*`, and do not create
+  per-API `alpakaFnDispatch` kernel specializations. Tuning belongs in the
+  host-side launch configuration (the `FrameSpec`/executor heuristic), not in
+  a second kernel implementation. Section 9 documents the narrow extension
+  mechanism for vendor interoperability when alpaka truly lacks a portable
+  operation; it is not the default way to write a kernel.
 - Host code is in `alpaka::onHost::*`. Kernel code is in `alpaka::onAcc::*` or
   in `alpaka::*` helpers usable in both domains. Never call `onHost` functions
   from a kernel.
@@ -229,6 +239,18 @@ onHost::wait(queue);
   deliberate raw thread-index kernels. Check `isSeqExecutor(exec)` before
   assuming more than one thread per block. Kernels must remain correct for any
   thread count.
+- The kernel body must be identical for all backends. When performance tuning
+  is needed, keep the kernel generic and choose `FrameSpec` (or `ThreadSpec`)
+  in a host-side helper from device properties and the device kind, for
+  example `device.getDeviceProperties()` (`warpSize`, `multiProcessorCount`,
+  `maxThreadsPerBlock`, `sharedMemPerBlockBytes`),
+  `getNumElemPerThread<T>(device_or_queue)`, `getArchSimdWidth<T>(...)`, and
+  `getCachelineSize(api, deviceKind)`. This is the pattern used by the
+  portable BLAKE3 benchmark in the alpaka bot fork PR #30: one generic
+  `SimdAlgo` kernel serves every backend, while a host `chooseFrameShape`
+  heuristic selects blocks/threads from `DeviceProperties`. A device-kind
+  branch in a host heuristic is allowed; a separate kernel for CUDA or CPU is
+  not the default and needs a portable fallback plus a concrete reason.
 - Worker groups for `onAcc::makeIdxMap`: `onAcc::worker::threadsInGrid`,
   `onAcc::worker::linearThreadsInGrid`, `onAcc::worker::blocksInGrid`,
   `onAcc::worker::linearBlocksInGrid`, `onAcc::worker::threadsInBlock`,
@@ -331,16 +353,26 @@ argument, and support multidimensional buffers:
 
 ## 9. Extensible function symbols and vendor interop
 
+Use this mechanism for vendor interoperability at host/library boundaries or
+for an operation that cannot be expressed with the portable alpaka API. It is
+not a route to maintain separate CUDA, HIP, SYCL, or CPU kernels: a generic
+fallback is mandatory, and a backend specialization requires evidence that
+the portable path cannot express the operation or cannot be tuned through the
+launch configuration.
+
 - Define a dispatched function with `ALPAKA_FN_SYMBOL(Name);` and overloads
   named `alpakaFnDispatch(Name, args...)` in the same namespace. A generic
   overload provides the portable fallback; overloads whose first argument is
   `Name::Spec<api::X, deviceKind::Y>` specialize for a backend. Call it with
-  `Name::call(queue, args...)` or `Name{}(args...)`.
+  `Name::call(queue, args...)` or `Name{}(args...)`. Keep the generic overload
+  complete and portable; do not leave any backend without a working fallback.
 - To submit a native backend operation while preserving queue order, use
   `queue.enqueueNativeFn([=](auto nativeQueue) { ... });` (the native queue
   handle/ID is passed by alpaka). Inside a kernel, native API code must be
   guarded by `ALPAKA_LANG_CUDA`, `ALPAKA_LANG_HIP`, or `ALPAKA_LANG_SYCL` /
   `ALPAKA_LANG_ONEAPI`. Do not let unguarded native calls reach other backends.
+  Any such backend-specific code must remain isolated behind a portable
+  fallback and documented as an intentional exception.
 
 ## 10. Building an application
 
@@ -391,6 +423,10 @@ alpaka_finalize(myApp)
 - Forgetting `onAcc::syncBlockThreads(acc)` around shared-memory reuse.
 - Omitting the `uniqueId()`/`__COUNTER__` id on shared declarations.
 - Reading uninitialized buffers (allocation does not zero memory).
+- Writing a separate CUDA/HIP/SYCL/CPU kernel (or `#if ALPAKA_LANG_*` around
+  kernel logic) when one generic alpaka kernel plus a host-side launch
+  heuristic would do the job. Specialize launch shape/tuning first, not the
+  algorithm.
 - Treating `Vec` dimension order as `[x, y, z]`; it is `[z, y, x]` with `x`
   fastest.
 - Passing `uint32_t` vectors to `getSubView`/partial operations on a view over

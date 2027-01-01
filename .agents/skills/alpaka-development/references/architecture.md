@@ -146,6 +146,30 @@ device code need `ALPAKA_FN_HOST_ACC`; accelerator-only helpers use
   into the queue order; the function receives the native queue handle/ID.
   Kernel-side native API calls must be guarded by the backend macros.
 
+## Portability rule and launch heuristics
+
+Alpaka's purpose is one heterogeneous implementation across CPU and GPU
+backends. The normal implementation is a single generic kernel (or library
+algorithm) written against `onAcc::concepts::Acc`, `concepts::Simd`,
+`onAcc::makeIdxMap`, and the `onHost` API. Backend-specific kernel bodies,
+`#if ALPAKA_LANG_*` around kernel logic, and `alpakaFnDispatch`
+`Spec<api::X, deviceKind::Y>` kernel specializations are exceptions for vendor
+interoperability or operations with no portable expression; they still need a
+complete portable fallback.
+
+Performance portability is handled mainly on the host side by selecting a
+launch configuration. A host heuristic may branch on `device.getDeviceKind()`
+and `device.getDeviceProperties()` (`warpSize`, `multiProcessorCount`,
+`maxThreadsPerBlock`, `sharedMemPerBlockBytes`, `maxBlocksPerGrid`, etc.) and
+on compile-time SIMD/cache properties (`getArchSimdWidth<T>`,
+`getNumElemPerThread<T>`, `getCachelineSize(api, deviceKind)`) to return a
+`FrameSpec`/`ThreadSpec`. The kernel itself remains unchanged across backends.
+The portable BLAKE3 benchmark in `psychocoderHPC-bot/alpaka` PR #30 is the
+reference: its single `SimdAlgo` kernel serves every backend, while a host
+`chooseFrameShape` function derives blocks and threads per device kind from
+device properties. Follow that separation: specialize the launch heuristic,
+not the kernel.
+
 ## Build system map
 
 - Top-level `CMakeLists.txt` defines options and includes subdirectories for

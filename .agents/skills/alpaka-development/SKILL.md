@@ -134,6 +134,19 @@ and report the missing skill instead of guessing the API.
   block/warp synchronization, alignment and pitches, signed/unsigned index
   conversions, SIMD lane behavior, and sequential-executor behavior (`cpuSerial`
   runs one thread per block; `onAcc::warp` size can be 1 on host).
+- Keep code single-source and heterogeneous. New user-facing kernels and
+  algorithms must be generic over `onAcc::concepts::Acc` and the API tags; do
+  not add backend-specific kernel bodies, `#if ALPAKA_LANG_*` kernel logic, or
+  `alpakaFnDispatch` kernel specializations just to support another backend.
+  In principle every computation can be written with the portable alpaka API.
+  If a backend needs different performance tuning, keep the kernel body
+  identical and specialize only the host-side launch heuristic
+  (`FrameSpec`/`ThreadSpec` selection from `DeviceProperties` such as
+  `warpSize`, `multiProcessorCount`, `maxThreadsPerBlock`, SIMD width, and
+  cache-line size) or executor scheduling. The portable BLAKE3 benchmark in
+  `psychocoderHPC-bot/alpaka` PR #30 is the reference pattern: one generic
+  `SimdAlgo` kernel for all backends and a host `chooseFrameShape` function
+  deriving the frame shape from device properties/device kind.
 - Document public declarations with Doxygen `/** ... */` where neighboring
   code does. In kernels, use `ALPAKA_ASSERT_ACC` for device assertions.
 - Do not reformat or refactor unrelated code. When a formatter changes files,
@@ -211,11 +224,17 @@ Testing rules:
 - **Public API change:** update the public wrapper/header, concepts and traits,
   all backend implementations, generic fallback, unit tests, doc snippet and
   tutorial text if user-facing, and `include/alpaka/alpaka.hpp` includes for
-  new public headers. Verify host preset and docs target.
-- **Backend bug fix:** determine whether the generic path or a backend override
-  is wrong, guard the fix with the proper `ALPAKA_LANG_*`/`ALPAKA_ARCH_*`
-  macro, add a regression test that runs through `allBackends` and skips
-  unavailable devices, and verify the host executor path still works.
+  new public headers. Verify host preset and docs target. Confirm the new API
+  can be used from one generic kernel or algorithm and does not force users to
+  write backend-specific kernels.
+- **Backend bug fix:** first determine whether the generic path or the
+  backend's host-side primitive/launch path is wrong; prefer fixing the shared
+  generic implementation so all backends benefit. Only guard truly hardware-
+  or SDK-specific primitives with `ALPAKA_LANG_*`/`ALPAKA_ARCH_*`, and keep a
+  portable fallback. Do not add a separate CUDA/CPU kernel when one generic
+  kernel plus a launch heuristic works. Add a regression test that runs through
+  `allBackends` and skips unavailable devices, and verify the host executor
+  path still works.
 - **Memory/queue/synchronization fix:** add tests for lifetime, const
   correctness, multidimensional/non-divisible pitches, and host/device sync
   where relevant. Use `test/unit/mem`, `test/unit/queue`, `test/unit/event`,
