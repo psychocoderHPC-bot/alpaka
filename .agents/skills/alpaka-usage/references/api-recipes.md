@@ -94,11 +94,12 @@ auto ptr = onHost::data(hostBuffer);
 auto pitches = onHost::getPitches(hostBuffer);
 ```
 
-Use a view from an STL container:
+Use a view from an STL container. STL containers use `size_t` extents:
 
 ```cpp
 std::vector<float> hostData(1024, 1.f);
 auto hostDataView = makeView(hostData);
+auto middleView = hostDataView.getSubView(size_t{16}, size_t{32}); // use size_t, not Vec{16u}
 auto deviceBuffer = onHost::allocLike(device, hostDataView);
 onHost::memcpy(queue, deviceBuffer, hostDataView);
 onHost::memcpy(queue, hostData, deviceBuffer); // STL container accepted as destination

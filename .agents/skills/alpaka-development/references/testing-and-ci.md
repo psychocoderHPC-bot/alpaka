@@ -90,7 +90,8 @@ CI sets:
 
   `alpaka::test::getDeviceOrSkipTest(cfg)` skips when no device is available;
   `alpakaTest/deviceHelper.hpp` also provides `getDeviceExecutorOrSkipTest`.
-  Include `<alpakaTest/deviceHelper.hpp>` and John Catch2 headers.
+  Include `<alpakaTest/deviceHelper.hpp>` and the Catch2 headers
+  (`<catch2/catch_test_macros.hpp>`, `<catch2/catch_template_test_macros.hpp>`).
 - Use `CHECK`/`REQUIRE`/`STATIC_REQUIRE` and `alpaka::test` helpers
   (`mathHelper.hpp`, `testMacros.hpp`) where appropriate. `testMacros.hpp`
   provides `CHECK_MESSAGE` and `REQUIRE_MESSAGE`.

@@ -129,7 +129,13 @@ int main()
 - Views: `makeView(hostVector)`, `makeView(hostArray)`,
   `makeView(api::host, ptr, extents)` (or another API), `buffer.getView()`,
   `buffer.getSubView(offset, extents)`, `view.getSubView(offset, extents)`.
-  Views do not own memory; keep the source alive.
+  Views do not own memory; keep the source alive. Offset/extent index types
+  must be losslessly compatible with the storage's extents type: a view over
+  `std::vector`/`std::array` uses `size_t` extents, so call `getSubView` and
+  partial `memcpy`/`memset` with `size_t` values or `Vec<size_t>`, while a
+  buffer allocated from `Vec{2u, 3u}` uses `uint32_t`. Check `getExtents()`'s
+  value type when unsure; mixing `Vec{2u}` with a `std::vector` view fails to
+  compile.
 - Query and access: `buffer.getExtents()`, `onHost::getExtents(x)`,
   `onHost::data(buffer)` or `buffer.data()`, `onHost::getPitches(buffer)`,
   `onHost::getAlignment(x)`, and `buffer[idx]`. A 1D element access takes a
@@ -368,6 +374,9 @@ alpaka_finalize(myApp)
 - Reading uninitialized buffers (allocation does not zero memory).
 - Treating `Vec` dimension order as `[x, y, z]`; it is `[z, y, x]` with `x`
   fastest.
+- Passing `uint32_t` vectors to `getSubView`/partial operations on a view over
+  `std::vector`/`std::array`; those storages use `size_t` extents. Use
+  `size_t` offsets and `Vec<size_t>`.
 - Putting `using namespace alpaka;` only inside `main()` while defining kernel
   functors at global scope; qualify names with `alpaka::` or wrap both in a
   named namespace.
