@@ -79,7 +79,9 @@ int main()
   shorthand `auto selector = api::host + deviceKind::cpu;`, or
   `onHost::DeviceSelector{spec}`. `api::host + deviceKind::cpu` already
   returns a `DeviceSelector`; do not pass it to `makeDeviceSelector`. The
-  function form takes `(api, deviceKind)` or a `DeviceSpec`. Check `selector.getDeviceCount()` or
+  function form takes `(api, deviceKind)` or a `DeviceSpec`.
+  `selector.makeDevice(index)` is non-const, so declare the selector as
+  `auto selector`, not `auto const selector`. Check `selector.getDeviceCount()` or
   `selector.isAvailable()` before `selector.makeDevice(index)`; do not call
   `makeDevice` when the count is zero. `selector.getDeviceProperties(i)` works
   without creating a device; its fields include `warpSize`,
@@ -152,7 +154,9 @@ int main()
   `onHost::fill(queue, dst, value)` (element fill). STL vectors and arrays are
   modeled as host data sources and may be passed directly to `memcpy`; wrap
   them with `makeView` when an explicit view is needed or when passing them to
-  a kernel or algorithm.
+  a kernel or algorithm. `memcpy`, `memset`, and `fill` do not take an executor
+  argument; only host algorithms (`transform`, `iota`, `reduce`,
+  `transformReduce`, `concurrent`, `scan`) and kernel launches do.
 - Lifetime rules: a buffer may be destroyed while queued work uses it only
   after `buffer.destructorWaitFor(queue)` or after `onHost::wait(queue)`. For
   asynchronous copies keep the source host container alive until
@@ -170,7 +174,11 @@ int main()
 - Convert linear and multidimensional indices with
   `linearize(extents, idx)` and `mapToND(extents, linearIdx)`. Use
   `IdxRange{extents}`, `IdxRange{begin, end}`, or
-  `IdxRange{begin, end, step}` to describe iteration ranges.
+  `IdxRange{begin, end, step}` to describe iteration ranges. `IdxRange` lives
+  in `alpaka::` (the same namespace as `Vec`, `CVec`, `KernelBundle`,
+  `FrameSpec`, and `ThreadSpec`), not in `alpaka::onAcc::`; write
+  `alpaka::IdxRange` or rely on a `using namespace alpaka;` directive in the
+  kernel's enclosing namespace.
 - `divCeil(a, b)` and `divExZero(a, b)` divide vectors/scalars; `pCast<T>(v)`
   casts all components. Generic code should use
   `concepts::Vector auto`, `concepts::CVector auto`, and
@@ -303,8 +311,11 @@ argument, and support multidimensional buffers:
 - `onHost::concurrent<T>(queue, [exec,] extents, functor, buffers...)` where
   the functor receives `concepts::SimdPtr` arguments and writes through them
   (`a = a.load() + b.load();`).
-- `onHost::inclusiveScan(queue, [exec,] tmpBuffer, out, in)` with
+- `onHost::inclusiveScan(queue, [exec,] out, in)` performs an inclusive scan;
+  the optional scratch-buffer overload is
+  `onHost::inclusiveScan(queue, [exec,] tmpBuffer, out, in)` with
   `tmpBuffer = onHost::alloc<std::byte>(device, onHost::getScanBufferSize<T>(extents))`.
+  In-place scan is `onHost::inclusiveScanInPlace(queue, [exec,] buffer)`.
 - Generators implement the data-source interface and can be passed as inputs.
   For example `LinearizedIdxGenerator{extents}` supplies linear indices and
   works with `transform`.

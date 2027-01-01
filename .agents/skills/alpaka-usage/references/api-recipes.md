@@ -407,8 +407,11 @@ onHost::inclusiveScan(queue, exec::cpuSerial, tmp, outputBuffer, inputBuffer);
 ```
 
 The `concurrent` functor receives `concepts::SimdPtr` arguments and writes
-through them (`a = a.load() + b.load();`). `inclusiveScan` also has
-`inclusiveScanInPlace`; use the scratch-buffer overload for explicit control.
+through them (`a = a.load() + b.load();`). `inclusiveScan` has an overload
+without scratch storage: `onHost::inclusiveScan(queue, [exec,] out, in)`, and
+the scratch-buffer form above; in-place scan is
+`onHost::inclusiveScanInPlace(queue, [exec,] buffer)`. `fill`, `memcpy`, and
+`memset` do not take an executor argument.
 
 ## Kernel function symbol and vendor interop
 
