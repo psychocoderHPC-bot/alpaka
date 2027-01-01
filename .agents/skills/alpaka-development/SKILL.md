@@ -117,7 +117,10 @@ guessing the API.
   - Use `constexpr` for functions callable from both host and accelerator,
     including kernel functors and helpers. Supported compilers treat
     `constexpr` as host-device callable automatically; prefer `constexpr`
-    instead of `ALPAKA_FN_ACC` or `ALPAKA_FN_HOST_ACC` in new code.
+    instead of `ALPAKA_FN_ACC` or `ALPAKA_FN_HOST_ACC` in new code. Do not
+    apply `constexpr` to host-only runtime helpers that use device selectors,
+    devices, queues, events, buffers, or host algorithms; those types are not
+    literal and a `constexpr` function using them fails to compile.
   - `ALPAKA_FN_HOST_ACC` is only rarely required when a function cannot be
     `constexpr` (for example declarations without a constexpr definition or
     non-constexpr backend primitive wrappers). `ALPAKA_FN_ACC` remains valid

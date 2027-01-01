@@ -50,7 +50,9 @@ header-only C++20. Include `<alpaka/alpaka.hpp>` and link the CMake target
   when a function cannot be `constexpr` (for example a declaration or a
   non-constexpr backend primitive wrapper). `ALPAKA_FN_ACC` remains supported
   in existing code, but do not add these attributes where `constexpr` works.
-  Host-only helpers use `ALPAKA_FN_HOST`.
+  Do not mark host-only runtime functions `constexpr`: device selectors,
+  devices, queues, events, buffers, and host algorithms are not literal types.
+  Host-only helpers use a normal function or `ALPAKA_FN_HOST`.
 - A kernel is a function object whose `operator()` is `const`, returns `void`,
   takes `onAcc::concepts::Acc auto const& acc` as its first parameter, and is
   trivially copyable. Kernel arguments are passed by value and must be
