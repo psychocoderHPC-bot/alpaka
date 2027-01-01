@@ -234,8 +234,9 @@ int main()
   (`alpaka::Alignment<N>`, `AutoAligned`) and byte pitches. `makeView` accepts
   explicit pitches and alignment, e.g.
   `makeView(api, ptr, extents, pitches, Alignment<N>{})` or
-  `makeView<T, Alignment<N>>(api, ptr, extents, ...)`;
-  `calculatePitchesFromExtents<T>(extents)` computes packed pitches.
+  `makeView<T, Alignment<N>>(api, ptr, extents, ...)`; the pointer parameter
+  must be a mutable `T*` for a writable view. `calculatePitchesFromExtents<T>(extents)`
+  computes packed pitches.
   `Alignment<N>::get<T>()` returns the numeric byte alignment and
   `alpaka::getAlignment(x)` returns an `Alignment<N>` tag (compare with
   `ALPAKA_TYPEOF(alpaka::getAlignment(view))::get<T>() >= N`); subviews
@@ -394,6 +395,11 @@ onHost::wait(queue);
   multiple frame elements on a worker instead of requiring one physical thread
   per element. Keep kernels expressed with `makeIdxMap` so this loop works and
   never assume one frame element equals one physical thread.
+- `onHost::concepts::FrameSpec` constrains FrameSpec arguments;
+  `frameSpec.getNumFrames()` and `frameSpec.getFrameExtents()` return the
+  logical frame shape, and `getFrameSpec` accepts `concepts::VectorOrScalar`
+  extents. Use these queries in host heuristics/scratch sizing rather than
+  assuming physical block/thread counts.
 - `onHost::ThreadSpec{numBlocks, numThreadsPerBlock, executor}` is a very
   specific escape hatch only for kernels that truly require exact control of
   physical threads and blocks (for example a kernel intentionally using raw

@@ -87,6 +87,10 @@ matches their allowed execution domain; the tutorial terms chapter
 - `DeviceSpec.hpp` and `DeviceSelector.hpp` select platforms and devices from
   `(api, deviceKind)` combinations. `Device.hpp` wraps a backend handle and
   exposes `makeQueue`, `makeEvent`, allocation, and `wait`.
+- `FrameSpec.hpp` provides `concepts::FrameSpec`, `getNumFrames()`/
+  `getFrameExtents()` queries, and `getFrameSpec(device, executor, extents)`
+  (accepts `concepts::VectorOrScalar` extents); `ThreadSpec.hpp` is the
+  explicit physical-thread/block escape hatch.
 - `Queue.hpp` is a handle with `QueuePolicyList` policies (queue kind and
   timing). `enqueue` accepts `ThreadSpec` or `FrameSpec` plus a `KernelBundle`
   and routes to backend executors. `Event.hpp` and `EventPolicyList.hpp` model
