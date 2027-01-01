@@ -77,7 +77,9 @@ int main()
   `deviceKind::amdGpu`, `deviceKind::intelGpu`.
 - Select with `auto selector = onHost::makeDeviceSelector(spec);`, or the
   shorthand `auto selector = api::host + deviceKind::cpu;`, or
-  `onHost::DeviceSelector{spec}`. Check `selector.getDeviceCount()` or
+  `onHost::DeviceSelector{spec}`. `api::host + deviceKind::cpu` already
+  returns a `DeviceSelector`; do not pass it to `makeDeviceSelector`. The
+  function form takes `(api, deviceKind)` or a `DeviceSpec`. Check `selector.getDeviceCount()` or
   `selector.isAvailable()` before `selector.makeDevice(index)`; do not call
   `makeDevice` when the count is zero. `selector.getDeviceProperties(i)` works
   without creating a device; its fields include `warpSize`,
@@ -308,7 +310,13 @@ argument, and support multidimensional buffers:
   works with `transform`.
 - Functor signatures used by these algorithms must be `ALPAKA_FN_ACC` and
   accept/return the matching SIMD or scalar wrapper types required by the
-  chosen wrapper.
+  chosen wrapper. In particular, the binary reduction functor of `reduce` and
+  `transformReduce` is invoked on `concepts::Simd` packs by default: use
+  `std::plus{}`/`std::multiplies{}`, write a generic
+  `operator()(concepts::Simd auto const&, concepts::Simd auto const&)`, or
+  wrap a scalar-only functor in `ScalarFunc{...}`. A functor that only accepts
+  plain `int`/`float` arguments fails to compile for `reduce` and
+  `transformReduce` unless wrapped.
 
 ## 9. Extensible function symbols and vendor interop
 
@@ -383,6 +391,12 @@ alpaka_finalize(myApp)
 - Casting `acc[layer::block].idx()` or `acc[layer::thread].idx()` directly to a
   scalar; these return one-component `Vec` values in 1D. Use structured
   binding or `.x()`.
+- Passing `api::host + deviceKind::cpu` to `makeDeviceSelector`; that
+  expression is already a selector. Either assign it directly or call
+  `makeDeviceSelector(api::host, deviceKind::cpu)`.
+- Using a scalar-only custom binary functor with `reduce`/`transformReduce`
+  without `ScalarFunc{...}`; the default path calls it with `concepts::Simd`
+  operands.
 
 ## 12. Reference files
 
