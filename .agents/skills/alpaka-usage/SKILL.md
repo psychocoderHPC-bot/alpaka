@@ -115,7 +115,11 @@ int main()
   returns a `DeviceSelector`; do not pass it to `makeDeviceSelector`. The
   function form takes `(api, deviceKind)` or a `DeviceSpec`.
   `selector.makeDevice(index)` is non-const, so declare the selector as
-  `auto selector`, not `auto const selector`. Check `selector.getDeviceCount()` or
+  `auto selector`, not `auto const selector`. `device.makeQueue()` and
+  `device.makeEvent()` are also non-const; helpers that create queues/events
+  should take the device by value (`onHost::concepts::Device auto device`;
+  handles are shallow copies) or by non-const reference, not as
+  `Device auto const&`. Check `selector.getDeviceCount()` or
   `selector.isAvailable()` before `selector.makeDevice(index)`; do not call
   `makeDevice` when the count is zero. `selector.getDeviceProperties(i)` works
   without creating a device; its fields include `warpSize`,
@@ -511,6 +515,9 @@ alpaka_finalize(myApp)
 - Passing `api::host + deviceKind::cpu` to `makeDeviceSelector`; that
   expression is already a selector. Either assign it directly or call
   `makeDeviceSelector(api::host, deviceKind::cpu)`.
+- Taking a device helper parameter as `Device auto const&` and then calling
+  `device.makeQueue()`/`device.makeEvent()`; those methods are non-const. Take
+  the device handle by value (`Device auto device`) or non-const reference.
 - Wrapping a scalar-only binary reduction functor in `ScalarFunc{...}` for
   `reduce`/`transformReduce`; `ScalarFunc` is for element-wise transform
   functors. A custom `reduceOp` must accept scalar and Simd operands and provide
