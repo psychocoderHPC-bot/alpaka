@@ -155,9 +155,10 @@ CI sets:
 - local `#pragma once` check for `.hpp`
   (`script/git_pre_commit/check_pragma_once.sh`)
 
-Run `pre-commit run --all-files --show-diff-on-failure` before reporting a
-change, or `pre-commit run --files <paths>` for a narrow edit. Do not commit
-directly to `dev_v3.x`; the hook blocks it.
+Install the hooks once in the clone with `pre-commit install`, then run
+`pre-commit run --all-files --show-diff-on-failure` before reporting a change,
+or `pre-commit run --files <paths>` for a narrow edit. Do not commit directly
+to `dev_v3.x`; the hook blocks it.
 
 ## CI and helper scripts
 

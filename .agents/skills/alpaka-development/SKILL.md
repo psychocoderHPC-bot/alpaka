@@ -233,10 +233,13 @@ Testing rules:
 - Add an example or benchmark practice only when it demonstrates a real usage
   pattern: `example/` targets link `alpaka::alpaka`, call `alpaka_finalize`,
   and use `Catch2::Catch2WithMain` when written as Catch2 benchmarks/tests.
-- Run `pre-commit run --all-files` (or `pre-commit run --files <changed>`)
-  before reporting completion. The hook `no-commit-to-branch` forbids committing
-  directly to `dev_v3.x`; work on a topic branch. Never bypass hooks silently;
-  if a tool is unavailable, report which check was not run.
+- Install the repository hooks once in your clone with `pre-commit install`
+  (the configuration also installs pre-push hooks). Before reporting
+  completion run `pre-commit run --all-files --show-diff-on-failure` (or
+  `pre-commit run --files <changed>` for a narrow edit). The hook
+  `no-commit-to-branch` forbids committing directly to `dev_v3.x`; work on a
+  topic branch. Never bypass hooks silently; if a tool is unavailable, report
+  which check was not run.
 - Test what is available, and state exactly which backends/compilers/tests were
   actually run. Do not claim CUDA/HIP/SYCL validation from a host-only run.
   If a backend toolchain is missing, verify compile-time guards and generic
