@@ -23,7 +23,16 @@ header-only C++20. Include `<alpaka/alpaka.hpp>` and link the CMake target
   operation; it is not the default way to write a kernel.
 - Host code is in `alpaka::onHost::*`. Kernel code is in `alpaka::onAcc::*` or
   in `alpaka::*` helpers usable in both domains. Never call `onHost` functions
-  from a kernel.
+  from a kernel. The namespace tells you where an object or function is
+  usable; the tutorial terms chapter describes this contract.
+- Alpaka interfaces use concept-constrained abbreviated templates such as
+  `concepts::IMdSpan auto out`, `concepts::IDataSource auto const& in`, and
+  `onAcc::concepts::Acc auto const& acc`. The template type is deduced from
+  the argument, so you normally do not spell out template arguments for
+  buffers or views. Explicit template arguments are used where the caller
+  chooses a value or type, for example `onHost::alloc<float>(...)`,
+  `onHost::iota<int>(...)`, `CVec<uint32_t, 4>`, or a function templated on a
+  user-selected constant such as `foo<32>()`.
 - Prefer `constexpr` for functions callable on the accelerator, including
   kernel `operator()` bodies, helpers they call, and algorithm functors.
   Supported compilers treat `constexpr` functions as host-device callable

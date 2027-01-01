@@ -24,6 +24,38 @@ helpers and kernel functors as `constexpr`; supported compilers treat
 the rare non-constexpr cases (declarations or backend primitive wrappers) and
 `ALPAKA_FN_HOST` for host-only code.
 
+## Public interface signature style
+
+Alpaka public interfaces prefer C++20 abbreviated function templates with
+concepts when the template type is inferred from an argument:
+
+```cpp
+// Preferred: concepts guard the parameters and the template is deduced.
+template<typename T_Value>
+void scale(
+    alpaka::concepts::IMdSpan auto out,
+    alpaka::concepts::IDataSource auto const& in,
+    T_Value const& factor);
+
+// Avoid when the buffer types are deduced anyway:
+template<typename T_Value, typename T_Out, typename T_In>
+void scale(T_Out out, T_In const& in, T_Value const& factor);
+```
+
+Use explicit template parameters when the caller sets them explicitly, for
+example `foo<32>()`, `onHost::alloc<T>`, `onHost::iota<T>`, or
+`CVec<T, extents...>`. Concepts guard interfaces, express requirements
+concisely, and make it visible that a parameter's type derives from the
+argument. The same style appears throughout `include/alpaka/onHost/`,
+`include/alpaka/onAcc/`, and `include/alpaka/mem/`.
+
+The namespace split is part of the user-facing contract: `alpaka::onHost::`
+contains host-controller-only objects and methods, `alpaka::onAcc::` contains
+kernel-side objects and methods, and `alpaka::` contains generic types and
+helpers usable in both domains. Keep new declarations in the namespace that
+matches their allowed execution domain; the tutorial terms chapter
+(`docs/source/basic/terms.rst`) explains this mapping to users.
+
 ## API and backend layout
 
 `include/alpaka/api/`:

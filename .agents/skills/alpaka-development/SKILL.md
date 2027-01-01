@@ -133,6 +133,24 @@ and report the missing skill instead of guessing the API.
 - Keep public names and signatures stable unless the task explicitly changes
   the API. Prefer internal traits and overloads over changing user-facing
   types. Use concepts and `requires` clauses to make errors readable.
+- Interface signature style: when a parameter type is deduced from an
+  argument, prefer concept-constrained abbreviated templates
+  (`concepts::IMdSpan auto out`, `concepts::IDataSource auto const& in`,
+  `onAcc::concepts::Acc auto const& acc`, `concepts::Vector auto`) over an
+  explicit `template<typename T>` parameter list. The constrained `auto`
+  guards the interface and shows the user that the template type is derived
+  from the argument. Use explicit template parameters for values or types the
+  caller sets explicitly, for example `foo<32>()`,
+  `onHost::alloc<T>(device, extents)`, `onHost::iota<T>(...)`, or
+  `CVec<T, extents...>`. This style is used throughout
+  `include/alpaka/onHost/` and `include/alpaka/onAcc/`; follow neighboring
+  headers and `docs/source/tutorial/terms.rst`.
+- Namespace placement is part of the interface: host-controller-only API goes
+  in `alpaka::onHost::`, kernel-side API in `alpaka::onAcc::`, and generic
+  types/helpers usable in both domains in `alpaka::`. The namespaces show users
+  where an object or method can be used; do not leak host-only API into
+  `onAcc` or accelerator concepts into `onHost` unless the operation is
+  generic by design.
 - Treat correctness as multi-backend correctness: object lifetime and handle
   ownership, const propagation through spans, data races and memory fences,
   block/warp synchronization, alignment and pitches, signed/unsigned index
