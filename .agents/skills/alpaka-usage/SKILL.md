@@ -274,8 +274,10 @@ onHost::wait(queue);
   counts.
 - Use `onHost::ThreadSpec{numBlocks, numThreadsPerBlock, executor}` only for
   deliberate raw thread-index kernels. Check `isSeqExecutor(exec)` before
-  assuming more than one thread per block. Kernels must remain correct for any
-  thread count.
+  assuming more than one thread per block. For sequential executors such as
+  `exec::cpuSerial`, `numThreadsPerBlock` must be `1`; a `ThreadSpec` with
+  more than one thread per block throws at runtime (`Thread block extent must
+  be 1`). Kernels must remain correct for any thread count.
 - `FrameSpec` describes logical parallelism and does not guarantee that the
   derived physical thread/block count or block indices match `numFrames` or
   `frameExtents`. Do not derive work indices from raw
@@ -531,6 +533,9 @@ alpaka_finalize(myApp)
 - Using raw `acc[layer::block]`/`acc[layer::thread]` indices with `FrameSpec`
   when the kernel must cover all frames; `FrameSpec` does not guarantee the
   physical block/thread mapping. Use `makeIdxMap` or an explicit `ThreadSpec`.
+- Passing more than one thread per block in a `ThreadSpec` for a sequential
+  executor such as `exec::cpuSerial`; sequential executors require exactly one
+  thread per block and throw otherwise.
 - Copying between a 2D subview and a 1D view (or otherwise mismatched
   dimensionality); make both data storages match in dimension and extents, or
   use a matching-shape host buffer and extent.
