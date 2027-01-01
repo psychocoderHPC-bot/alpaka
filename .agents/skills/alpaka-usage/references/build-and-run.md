@@ -102,8 +102,11 @@ libraries.
 - `benchmark/babelstream` and `benchmark/HACCmk`: performance-oriented
   kernels and benchmark harness style.
 - Portable benchmarks put tuning in a host-side launch heuristic: keep one
-  generic SIMD kernel for all backends and choose `FrameSpec`/`ThreadSpec`
-  from `DeviceProperties` without backend-specific kernels.
+  generic SIMD kernel for all backends and choose a `FrameSpec` from
+  `DeviceProperties` without backend-specific kernels. Prefer `FrameSpec`
+  everywhere; it allows multiple elements per frame and CPU executors loop
+  over them. `ThreadSpec` is only for the rare exact physical thread-control
+  kernel.
 - `docs/snippets/example/*.cpp`: small compilable documentation snippets for
   devices, queues, memory, kernels, shared memory, atomics, synchronization,
   math, events, random, warp, intrinsics, vendor interop, SIMD kernels, and

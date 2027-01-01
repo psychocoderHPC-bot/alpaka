@@ -86,7 +86,9 @@ guessing the API.
   `200_vendorInterop.cpp`).
 - Execution flow: `DeviceSelector` queries a `Platform`, `Device` creates
   handles to `Queue`/`Event`/buffers, `Queue::enqueue(FrameSpec or ThreadSpec,
-  KernelBundle)` converts a `FrameSpec` into a backend `ThreadSpec` and calls
+  KernelBundle)` normally receives a `FrameSpec` (preferred; it allows
+  multiple elements per frame) and converts it into a backend `ThreadSpec`,
+  then calls
   an executor (`api/host/exec/*` or backend executor files), and kernels
   receive an `onAcc::Acc` built from a `Dict` of layer objects. `KernelBundle`
   enforces trivially copyable kernel functions and arguments and applies
@@ -179,12 +181,16 @@ guessing the API.
   `alpakaFnDispatch` kernel specializations just to support another backend.
   In principle every computation can be written with the portable alpaka API.
   If a backend needs different performance tuning, keep the kernel body
-  identical and specialize only the host-side launch heuristic
-  (`FrameSpec`/`ThreadSpec` selection from `DeviceProperties` such as
-  `warpSize`, `multiProcessorCount`, `maxThreadsPerBlock`, SIMD width, and
-  cache-line size) or executor scheduling. Keep one generic `SimdAlgo` kernel
-  or generic `makeIdxMap` kernel for all backends, with a host helper deriving
-  the `FrameSpec`/`ThreadSpec` from device properties and device kind.
+  identical and specialize only the host-side launch heuristic (`FrameSpec`
+  selection from `DeviceProperties` such as `warpSize`, `multiProcessorCount`,
+  `maxThreadsPerBlock`, SIMD width, and cache-line size) or executor
+  scheduling. Prefer `FrameSpec` for all kernels: a frame can contain multiple
+  elements and CPU executors loop over multiple frame elements instead of
+  requiring one physical thread per element. Keep one generic `SimdAlgo`
+  kernel or generic `makeIdxMap` kernel for all backends, with a host helper
+  deriving the `FrameSpec` from device properties and device kind. Use
+  `ThreadSpec` only for the rare kernel that truly requires exact physical
+  thread/block control, not for tuning or general computation.
 - Document public declarations with Doxygen `/** ... */` where neighboring
   code does. In kernels, use `ALPAKA_ASSERT_ACC` for device assertions.
 - Do not reformat or refactor unrelated code. When a formatter changes files,

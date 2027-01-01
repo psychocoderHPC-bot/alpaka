@@ -211,11 +211,14 @@ and `device.getDeviceProperties()` (`warpSize`, `multiProcessorCount`,
 `maxThreadsPerBlock`, `sharedMemPerBlockBytes`, `maxBlocksPerGrid`, etc.) and
 on compile-time SIMD/cache properties (`getArchSimdWidth<T>`,
 `getNumElemPerThread<T>`, `getCachelineSize(api, deviceKind)`) to return a
-`FrameSpec`/`ThreadSpec`. The kernel itself remains unchanged across backends.
-A portable tuning pattern has a single `SimdAlgo`/`makeIdxMap` kernel serve
-every backend, while a host helper derives blocks and threads per device kind
-from device properties. Follow that separation: specialize the launch
-heuristic, not the kernel.
+`FrameSpec`. Prefer `FrameSpec` for all kernels: it allows multiple elements
+per frame, and CPU executors loop over multiple elements of a frame instead of
+requiring one physical thread per element. The kernel itself remains unchanged
+across backends. A portable tuning pattern has a single `SimdAlgo`/`makeIdxMap`
+kernel serve every backend, while a host helper derives the `FrameSpec` per
+device kind from device properties. `ThreadSpec` is only for the rare kernel
+that truly needs exact physical thread/block control, not a tuning tool.
+Follow that separation: specialize the launch heuristic, not the kernel.
 
 ## Build system map
 

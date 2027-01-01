@@ -286,28 +286,36 @@ onHost::wait(queue);
   for 2D/multidimensional ranges.
 - `KernelBundle{kernel, args...}` binds the functor and its arguments. The
   accelerator is supplied by the runtime and is not listed in the bundle.
-- Preferred launch shape: `onHost::getFrameSpec(device, executor, extents)`
-  returns a `FrameSpec` suited to `makeIdxMap`. Manual shapes are
-  `onHost::FrameSpec{numFrames, frameExtents, executor}`; `numFrames` and
-  `frameExtents` are vectors/scalars and may be `CVec` when compile-time shape
-  is needed. `FrameSpec` describes logical parallelism, not exact block/thread
-  counts.
-- Use `onHost::ThreadSpec{numBlocks, numThreadsPerBlock, executor}` only for
-  deliberate raw thread-index kernels. Check `isSeqExecutor(exec)` before
-  assuming more than one thread per block. For sequential executors such as
-  `exec::cpuSerial`, `numThreadsPerBlock` must be `1`; a `ThreadSpec` with
-  more than one thread per block throws at runtime (`Thread block extent must
-  be 1`). Kernels must remain correct for any thread count.
-- `FrameSpec` describes logical parallelism and does not guarantee that the
-  derived physical thread/block count or block indices match `numFrames` or
+- Always prefer `FrameSpec` for kernel launches, including reductions,
+  shared-memory kernels, and benchmarks. `onHost::getFrameSpec(device,
+  executor, extents)` returns a `FrameSpec` suited to `makeIdxMap`; manual
+  shapes are `onHost::FrameSpec{numFrames, frameExtents, executor}` where
+  `numFrames` and `frameExtents` are vectors/scalars (use `CVec` when
+  compile-time shape is needed). A frame can hold multiple elements: GPU
+  executors map frames to hardware threads, while CPU executors loop over
+  multiple frame elements on a worker instead of requiring one physical thread
+  per element. Keep kernels expressed with `makeIdxMap` so this loop works and
+  never assume one frame element equals one physical thread.
+- `onHost::ThreadSpec{numBlocks, numThreadsPerBlock, executor}` is a very
+  specific escape hatch only for kernels that truly require exact control of
+  physical threads and blocks (for example a kernel intentionally using raw
+  `acc[layer::block].idx()`/`acc[layer::thread].idx()` and exact thread
+  counts). Do not use `ThreadSpec` for ordinary kernels, reductions, shared
+  memory, benchmarks, or portable tuning; use `FrameSpec`. If `ThreadSpec` is
+  truly required, check `isSeqExecutor(exec)` before assuming more than one
+  thread per block: sequential executors such as `exec::cpuSerial` require
+  `numThreadsPerBlock == 1` and throw (`Thread block extent must be 1`)
+  otherwise. Kernels must remain correct for any thread count.
+- `FrameSpec` describes logical frames and does not guarantee that the derived
+  physical thread/block count or block indices match `numFrames` or
   `frameExtents`. Do not derive work indices from raw
   `acc[layer::block].idx()`/`acc[layer::thread].idx()` or from the number of
-  launched blocks when using `FrameSpec`; either iterate with `makeIdxMap` or
-  switch to an explicit `ThreadSpec` when exact raw indices are the intended
-  contract.
+  launched blocks when using `FrameSpec`; iterate with `makeIdxMap` instead.
+  Only use raw physical block/thread indices in the rare `ThreadSpec` kernel
+  that explicitly needs exact physical thread control.
 - The kernel body must be identical for all backends. When performance tuning
-  is needed, keep the kernel generic and choose `FrameSpec` (or `ThreadSpec`)
-  in a host-side helper from device properties and the device kind, for
+  is needed, keep the kernel generic and choose a `FrameSpec` in a host-side
+  helper from device properties and the device kind, for
   example `device.getDeviceProperties()` (`warpSize`, `multiProcessorCount`,
   `maxThreadsPerBlock`, `sharedMemPerBlockBytes`),
   `getNumElemPerThread<T>(device_or_queue)`, `getArchSimdWidth<T>(...)`, and
@@ -348,7 +356,9 @@ onHost::wait(queue);
   alpaka the byte count by adding a public `uint32_t dynSharedMemBytes` member
   to the kernel object, or by specializing
   `alpaka::onHost::trait::BlockDynSharedMemBytes<Kernel, ThreadSpec>` for
-  argument-dependent sizes. The trait takes precedence over the member. The
+  argument-dependent sizes (the trait template parameter is the backend's
+  converted thread specification; users still launch the kernel with a
+  `FrameSpec`). The trait takes precedence over the member. The
   kernel is responsible for bounds.
 - Atomics: `onAcc::atomicAdd(acc, &dst, value)` (optional scope argument, for
   example `onAcc::scope::device`), plus `atomicSub`, `atomicMin`, `atomicMax`,
@@ -505,9 +515,10 @@ alpaka_finalize(myApp)
   non-blocking queue, or copying results to host before `memcpy` completes.
 - Calling `onHost::makeDeviceSelector(...).makeDevice(0)` without checking the
   device count.
-- Using `ThreadSpec` together with `makeIdxMap` expectations, or writing a
-  kernel that assumes a fixed number of threads/blocks. Use `FrameSpec` and
-  `makeIdxMap` unless raw thread control is required.
+- Using `ThreadSpec` for an ordinary kernel, reduction, shared-memory kernel,
+  or performance tuning. Use `FrameSpec` and `makeIdxMap`; a CPU executor
+  loops over multiple elements of a frame, and `ThreadSpec` is reserved for
+  the rare kernel that needs exact physical thread/block control.
 - Passing a writable output as `IMdSpan auto const&` (const propagation blocks
   writes) or passing a buffer by reference into a kernel argument list.
 - Taking a shared scalar with `auto` instead of `auto&`, which creates a
@@ -552,7 +563,8 @@ alpaka_finalize(myApp)
   algorithms.
 - Using raw `acc[layer::block]`/`acc[layer::thread]` indices with `FrameSpec`
   when the kernel must cover all frames; `FrameSpec` does not guarantee the
-  physical block/thread mapping. Use `makeIdxMap` or an explicit `ThreadSpec`.
+  physical block/thread mapping. Use `makeIdxMap` with `FrameSpec`; reserve
+  `ThreadSpec` for kernels that truly require exact physical thread control.
 - Passing more than one thread per block in a `ThreadSpec` for a sequential
   executor such as `exec::cpuSerial`; sequential executors require exactly one
   thread per block and throw otherwise.

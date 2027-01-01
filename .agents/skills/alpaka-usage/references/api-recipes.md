@@ -380,8 +380,12 @@ auto chooseFrameSpec(
 Include `<algorithm>`, `<concepts>`, and `<limits>` when using the snippet.
 The important rule is that only this host heuristic branches on device kind;
 the kernel still uses one `onAcc::makeIdxMap`/`SimdAlgo` implementation for all
-backends. Prefer `onHost::getFrameSpec` for untuned code before adding a custom
-heuristic.
+backends. Always launch with a `FrameSpec`: it allows multiple elements per
+frame and CPU executors realize that as a loop over elements, so the same
+`makeIdxMap` kernel works across CPU and GPU executables. Do not use
+`ThreadSpec` for tuning; it is reserved for kernels that truly need exact
+physical thread/block control. Prefer `onHost::getFrameSpec` for untuned code
+before adding a custom heuristic.
 
 ## Events and timing
 
