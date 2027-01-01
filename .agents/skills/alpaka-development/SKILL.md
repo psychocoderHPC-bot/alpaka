@@ -165,10 +165,9 @@ and report the missing skill instead of guessing the API.
   identical and specialize only the host-side launch heuristic
   (`FrameSpec`/`ThreadSpec` selection from `DeviceProperties` such as
   `warpSize`, `multiProcessorCount`, `maxThreadsPerBlock`, SIMD width, and
-  cache-line size) or executor scheduling. The portable BLAKE3 benchmark in
-  `psychocoderHPC-bot/alpaka` PR #30 is the reference pattern: one generic
-  `SimdAlgo` kernel for all backends and a host `chooseFrameShape` function
-  deriving the frame shape from device properties/device kind.
+  cache-line size) or executor scheduling. Keep one generic `SimdAlgo` kernel
+  or generic `makeIdxMap` kernel for all backends, with a host helper deriving
+  the `FrameSpec`/`ThreadSpec` from device properties and device kind.
 - Document public declarations with Doxygen `/** ... */` where neighboring
   code does. In kernels, use `ALPAKA_ASSERT_ACC` for device assertions.
 - Do not reformat or refactor unrelated code. When a formatter changes files,

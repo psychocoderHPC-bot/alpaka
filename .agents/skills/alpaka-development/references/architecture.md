@@ -65,10 +65,11 @@ matches their allowed execution domain; the tutorial terms chapter
 - `concepts/api.hpp` defines the API concept; `executor.hpp` defines executor
   tags (`exec::cpuSerial`, `cpuOmpBlocks`, `cpuTbbBlocks`, `gpuCuda`, `gpuHip`,
   `oneApi`, `anyExecutor`) and executor lists.
-- `trait.hpp` defines backend-selected traits such as math/intrinsic
-  implementations, SIMD width (`GetArchSimdWidth`), pipeline count
+- `trait.hpp` defines backend-selected traits such as `GetMathImpl` and
+  `GetIntrinsicImpl`, SIMD width (`GetArchSimdWidth`), pipeline count
   (`GetNumPipelines`), cacheline size (`GetCachelineSize`), alignment
-  adjustment, and `IsExecutor`.
+  adjustment, and `IsExecutor`. Specialize these in
+  `include/alpaka/api/trait.hpp` or the matching backend trait header.
 - `generic.hpp` holds backend-independent fallbacks such as the SIMD fill
   kernel and fill operation.
 - `host/` contains the CPU platform/device/queue/event implementation, tags,
@@ -199,11 +200,10 @@ and `device.getDeviceProperties()` (`warpSize`, `multiProcessorCount`,
 on compile-time SIMD/cache properties (`getArchSimdWidth<T>`,
 `getNumElemPerThread<T>`, `getCachelineSize(api, deviceKind)`) to return a
 `FrameSpec`/`ThreadSpec`. The kernel itself remains unchanged across backends.
-The portable BLAKE3 benchmark in `psychocoderHPC-bot/alpaka` PR #30 is the
-reference: its single `SimdAlgo` kernel serves every backend, while a host
-`chooseFrameShape` function derives blocks and threads per device kind from
-device properties. Follow that separation: specialize the launch heuristic,
-not the kernel.
+A portable tuning pattern has a single `SimdAlgo`/`makeIdxMap` kernel serve
+every backend, while a host helper derives blocks and threads per device kind
+from device properties. Follow that separation: specialize the launch
+heuristic, not the kernel.
 
 ## Build system map
 

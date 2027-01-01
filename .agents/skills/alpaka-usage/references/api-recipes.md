@@ -334,11 +334,10 @@ distribution. Seed each thread from the base seed plus its global thread index.
 
 Keep the kernel body backend-neutral. If performance needs tuning, select the
 launch shape on the host from device properties instead of writing a separate
-CUDA or CPU kernel. The BLAKE3 benchmark in the bot fork PR #30 follows this
-pattern: one generic `SimdAlgo` kernel is used on every backend, and a host
-`chooseFrameShape(...)` helper inspects `device.getDeviceKind()` and
-`device.getDeviceProperties()` (`warpSize`, `multiProcessorCount`,
-`maxThreadsPerBlock`) to choose a `FrameSpec`.
+CUDA or CPU kernel. A portable tuning pattern uses one generic `SimdAlgo`
+kernel on every backend, with a host helper that inspects
+`device.getDeviceKind()` and `device.getDeviceProperties()` (`warpSize`,
+`multiProcessorCount`, `maxThreadsPerBlock`) to choose a `FrameSpec`.
 
 A simplified illustration (tune the constants to the measured workload):
 
@@ -489,7 +488,70 @@ queue.enqueue(frameSpec, KernelBundle{tutorial::VectorAdd{}, out, lhs, rhs});
 // or: tutorial::VectorAdd::call(queue, ...); for host functions
 ```
 
-A host-side specialization can be added as
-`alpakaFnDispatch(VectorAdd::Spec<api::Host, deviceKind::Cpu>, queue, ...)`.
-To enqueue native code inside a queue order, use
-`queue.enqueueNativeFn([=](auto nativeQueue) { ... });`.
+A host-side specialization uses the exact pattern from
+`docs/snippets/example/200_vendorInterop.cpp` (the generic overload is the
+portable fallback; the `Spec<api::Host, deviceKind::Cpu>` overload is optional
+interop):
+
+```cpp
+#include <algorithm>
+
+namespace affine
+{
+    ALPAKA_FN_SYMBOL(AffineTransform);
+
+    struct AffineScalar
+    {
+        float scale;
+        float shift;
+
+        constexpr auto operator()(float const& value) const -> float
+        {
+            return scale * value + shift;
+        }
+    };
+
+    // Generic fallback: callable on host and device.
+    template<typename T_Queue, concepts::IMdSpan T_Output, concepts::IDataSource T_Input>
+    constexpr void alpakaFnDispatch(
+        AffineTransform,
+        T_Queue&& queue,
+        T_Output&& output,
+        float scale,
+        float shift,
+        T_Input&& input)
+    {
+        onHost::transform(
+            ALPAKA_FORWARD(queue),
+            ALPAKA_FORWARD(output),
+            ScalarFunc{AffineScalar{scale, shift}},
+            ALPAKA_FORWARD(input));
+    }
+
+    // Optional host-CPU specialization using a native queue task.
+    template<typename T_Queue, concepts::IMdSpan T_Output, concepts::IDataSource T_Input>
+    constexpr void alpakaFnDispatch(
+        AffineTransform::Spec<api::Host, deviceKind::Cpu>,
+        T_Queue&& queue,
+        T_Output&& output,
+        float scale,
+        float shift,
+        T_Input&& input)
+    {
+        auto outPtr = output.data();
+        auto inPtr = input.data();
+        auto count = input.getExtents().x();
+        queue.enqueueNativeFn(
+            [=](auto /*nativeQueue*/)
+            {
+                std::transform(inPtr, inPtr + count, outPtr, AffineScalar{scale, shift});
+            });
+    }
+}
+```
+
+Use a named constrained template parameter such as
+`template<typename T_Queue, concepts::IMdSpan T_Output, concepts::IDataSource T_Input>`
+when arguments are forwarded or their types must be named. There is no public
+`onHost::concepts::Queue`; do not invent one. To enqueue native code inside a
+queue order, use `queue.enqueueNativeFn([=](auto nativeQueue) { ... });`.

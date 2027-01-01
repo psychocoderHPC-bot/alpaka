@@ -101,11 +101,9 @@ libraries.
   kernels, shared memory, random numbers, and events.
 - `benchmark/babelstream` and `benchmark/HACCmk`: performance-oriented
   kernels and benchmark harness style.
-- The portable BLAKE3 benchmark in the bot fork PR
-  `psychocoderHPC-bot/alpaka#30` (when that branch is checked out under
-  `benchmark/blake3`): one generic SIMD kernel for all backends with a
-  host-side `chooseFrameShape` launch heuristic derived from device
-  properties. Use it as the model for tuning without backend-specific kernels.
+- Portable benchmarks put tuning in a host-side launch heuristic: keep one
+  generic SIMD kernel for all backends and choose `FrameSpec`/`ThreadSpec`
+  from `DeviceProperties` without backend-specific kernels.
 - `docs/snippets/example/*.cpp`: small compilable documentation snippets for
   devices, queues, memory, kernels, shared memory, atomics, synchronization,
   math, events, random, warp, intrinsics, vendor interop, SIMD kernels, and

@@ -32,7 +32,12 @@ header-only C++20. Include `<alpaka/alpaka.hpp>` and link the CMake target
   buffers or views. Explicit template arguments are used where the caller
   chooses a value or type, for example `onHost::alloc<float>(...)`,
   `onHost::iota<int>(...)`, `CVec<uint32_t, 4>`, or a function templated on a
-  user-selected constant such as `foo<32>()`.
+  user-selected constant such as `foo<32>()`. The public concepts used in
+  signatures include `concepts::IMdSpan`, `concepts::IDataSource`,
+  `concepts::Vector`, `concepts::CVector`, `concepts::Simd`, `concepts::SimdPtr`,
+  `onAcc::concepts::Acc`, and `onHost::concepts::Device`; there is no public
+  `onHost::concepts::Queue`, so generic queue parameters in forwarded helpers
+  use a named template parameter as shown in `references/api-recipes.md`.
 - Prefer `constexpr` for functions callable on the accelerator, including
   kernel `operator()` bodies, helpers they call, and algorithm functors.
   Supported compilers treat `constexpr` functions as host-device callable
@@ -176,7 +181,12 @@ int main()
   `onHost::memcpy(queue, dst, src, extents)` (partial copy),
   `onHost::memset(queue, dst, byteValue)` and
   `onHost::memset(queue, dst, byteValue, extents)` (byte fill),
-  `onHost::fill(queue, dst, value)` (element fill). STL vectors and arrays are
+  `onHost::fill(queue, dst, value)` (element fill). Source and destination data
+  storages must have compatible dimensionality for a copy: a 2D subview is a
+  2D data source even when both extents are 1, and cannot be copied directly
+  from/to a 1D view such as one made from `std::vector`. For a single element
+  in a host-accessible buffer write it directly, or create a matching-shape
+  host buffer/view and copy with an extent. STL vectors and arrays are
   modeled as host data sources and may be passed directly to `memcpy`; wrap
   them with `makeView` when an explicit view is needed or when passing them to
   a kernel or algorithm. `memcpy`, `memset`, and `fill` do not take an executor
@@ -254,18 +264,24 @@ onHost::wait(queue);
   deliberate raw thread-index kernels. Check `isSeqExecutor(exec)` before
   assuming more than one thread per block. Kernels must remain correct for any
   thread count.
+- `FrameSpec` describes logical parallelism and does not guarantee that the
+  derived physical thread/block count or block indices match `numFrames` or
+  `frameExtents`. Do not derive work indices from raw
+  `acc[layer::block].idx()`/`acc[layer::thread].idx()` or from the number of
+  launched blocks when using `FrameSpec`; either iterate with `makeIdxMap` or
+  switch to an explicit `ThreadSpec` when exact raw indices are the intended
+  contract.
 - The kernel body must be identical for all backends. When performance tuning
   is needed, keep the kernel generic and choose `FrameSpec` (or `ThreadSpec`)
   in a host-side helper from device properties and the device kind, for
   example `device.getDeviceProperties()` (`warpSize`, `multiProcessorCount`,
   `maxThreadsPerBlock`, `sharedMemPerBlockBytes`),
   `getNumElemPerThread<T>(device_or_queue)`, `getArchSimdWidth<T>(...)`, and
-  `getCachelineSize(api, deviceKind)`. This is the pattern used by the
-  portable BLAKE3 benchmark in the alpaka bot fork PR #30: one generic
-  `SimdAlgo` kernel serves every backend, while a host `chooseFrameShape`
-  heuristic selects blocks/threads from `DeviceProperties`. A device-kind
-  branch in a host heuristic is allowed; a separate kernel for CUDA or CPU is
-  not the default and needs a portable fallback plus a concrete reason.
+  `getCachelineSize(api, deviceKind)`. A portable tuning pattern keeps one
+  generic `SimdAlgo` kernel for every backend and selects blocks/threads in a
+  host helper from `DeviceProperties`. A device-kind branch in a host
+  heuristic is allowed; a separate kernel for CUDA or CPU is not the default
+  and needs a portable fallback plus a concrete reason.
 - Worker groups for `onAcc::makeIdxMap`: `onAcc::worker::threadsInGrid`,
   `onAcc::worker::linearThreadsInGrid`, `onAcc::worker::blocksInGrid`,
   `onAcc::worker::linearBlocksInGrid`, `onAcc::worker::threadsInBlock`,
@@ -464,6 +480,12 @@ alpaka_finalize(myApp)
 - Using a scalar-only custom binary functor with `reduce`/`transformReduce`
   without `ScalarFunc{...}`; the default path calls it with `concepts::Simd`
   operands.
+- Using raw `acc[layer::block]`/`acc[layer::thread]` indices with `FrameSpec`
+  when the kernel must cover all frames; `FrameSpec` does not guarantee the
+  physical block/thread mapping. Use `makeIdxMap` or an explicit `ThreadSpec`.
+- Copying between a 2D subview and a 1D view (or otherwise mismatched
+  dimensionality); make both data storages match in dimension and extents, or
+  use a matching-shape host buffer and extent.
 
 ## 12. Reference files
 
