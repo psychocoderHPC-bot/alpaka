@@ -451,8 +451,10 @@ onHost::transform(
 onHost::iota<int>(queue, 10, buffer);
 onHost::reduce(queue, 0, resultBuffer, std::plus{}, inputBuffer);
 onHost::transformReduce(queue, 0, resultBuffer, std::plus{}, MultiplyValues{}, input1, input2);
-// A binary reduce/transform functor that accepts only scalar arguments must be
-// wrapped in ScalarFunc{...}; the default path invokes it on concepts::Simd packs.
+// reduceOp must be std::plus (or a custom functor accepting scalar and Simd
+// operands with an ADL alpakaAtomicInvoke overload). The transform functor may
+// be a Simd functor or ScalarFunc{a scalar-only functor}; ScalarFunc does not
+// make a scalar-only reduceOp work.
 onHost::concurrent<int>(queue, exec::cpuSerial, extents, MultiOutput{}, bufferA, bufferB, bufferC);
 auto tmp = onHost::alloc<std::byte>(device, onHost::getScanBufferSize<int>(inputBuffer.getExtents()));
 onHost::inclusiveScan(queue, exec::cpuSerial, tmp, outputBuffer, inputBuffer);

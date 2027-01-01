@@ -386,13 +386,21 @@ argument, and support multidimensional buffers:
 - Functor signatures used by these algorithms must be callable on the
   accelerator (`constexpr` is preferred; `ALPAKA_FN_ACC` is also accepted in
   existing code) and must accept/return the matching SIMD or scalar wrapper
-  types required by the chosen wrapper. In particular, the binary reduction functor of `reduce` and
-  `transformReduce` is invoked on `concepts::Simd` packs by default: use
-  `std::plus{}`/`std::multiplies{}`, write a generic
-  `operator()(concepts::Simd auto const&, concepts::Simd auto const&)`, or
-  wrap a scalar-only functor in `ScalarFunc{...}`. A functor that only accepts
-  plain `int`/`float` arguments fails to compile for `reduce` and
-  `transformReduce` unless wrapped.
+  types required by the chosen wrapper.
+- For `reduce` and the reduction step of `transformReduce`, the binary
+  reduction functor (`reduceOp`) must handle both scalar and `concepts::Simd`
+  operands and must be usable by the reduction's atomic accumulation.
+  `std::plus{}` has built-in support. A custom `reduceOp` must write a generic
+  `operator()(auto const&, auto const&)` (or equivalent constrained overloads
+  covering scalar and Simd) and provide an ADL-visible overload of
+  `alpaka::onAcc::atomic::alpakaAtomicInvoke(MyReduceFn, onAcc::concepts::Acc auto const& acc, auto* inOut, auto&&... args)`
+  in the functor's namespace. `ScalarFunc{...}` does NOT make a scalar-only
+  binary reduction functor work.
+- The element-wise transform functor of `transform` or the transform step of
+  `transformReduce` may operate on `concepts::Simd` packs, or be wrapped in
+  `ScalarFunc{...}` if it accepts plain scalar values. `std::multiplies{}` is
+  suitable as a transform functor; `reduceOp` is normally `std::plus{}` (do not
+  use `std::multiplies{}` as `reduceOp` without providing its atomic invoke).
 
 ## 9. Extensible function symbols and vendor interop
 
@@ -488,9 +496,13 @@ alpaka_finalize(myApp)
 - Passing `api::host + deviceKind::cpu` to `makeDeviceSelector`; that
   expression is already a selector. Either assign it directly or call
   `makeDeviceSelector(api::host, deviceKind::cpu)`.
-- Using a scalar-only custom binary functor with `reduce`/`transformReduce`
-  without `ScalarFunc{...}`; the default path calls it with `concepts::Simd`
-  operands.
+- Wrapping a scalar-only binary reduction functor in `ScalarFunc{...}` for
+  `reduce`/`transformReduce`; `ScalarFunc` is for element-wise transform
+  functors. A custom `reduceOp` must accept scalar and Simd operands and provide
+  an ADL `alpakaAtomicInvoke` overload; use `std::plus{}` when that is enough.
+- Using `std::multiplies{}` as the reduction functor of `reduce`/
+  `transformReduce` without a matching `alpakaAtomicInvoke` overload; it works
+  as an element-wise transform functor, not as a reduction functor.
 - Using raw `acc[layer::block]`/`acc[layer::thread]` indices with `FrameSpec`
   when the kernel must cover all frames; `FrameSpec` does not guarantee the
   physical block/thread mapping. Use `makeIdxMap` or an explicit `ThreadSpec`.
