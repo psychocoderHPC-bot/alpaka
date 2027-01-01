@@ -46,12 +46,7 @@ namespace alpaka
 
             constexpr EmuSimd() = default;
 
-            constexpr EmuSimd(EmuSimd const& other)
-            {
-                // attention:  using default constructor results in bad performance
-                for(uint32_t i = 0u; i < T_width; ++i)
-                    BaseType::operator[](i) = other[i];
-            }
+            constexpr EmuSimd(EmuSimd const& other) = default;
 
             constexpr EmuSimd(EmuSimd&&) = default;
             constexpr EmuSimd& operator=(EmuSimd&& rhs) = default;
