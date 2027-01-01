@@ -191,8 +191,11 @@ int main()
   `onHost::memcpy(queue, dst, src, extents)` (partial copy),
   `onHost::memset(queue, dst, byteValue)` and
   `onHost::memset(queue, dst, byteValue, extents)` (byte fill),
-  `onHost::fill(queue, dst, value)` (element fill). Source and destination data
-  storages must have compatible dimensionality for a copy: a 2D subview is a
+  `onHost::fill(queue, dst, value)` (element fill). `memcpy`/`memset`/`fill`
+  expect data-storage objects (buffers, views, STL containers); to copy
+  to/from a raw pointer, first create a non-owning view with
+  `makeView(api::host, ptr, extents)` instead of passing the pointer directly.
+  Source and destination data storages must have compatible dimensionality for a copy: a 2D subview is a
   2D data source even when both extents are 1, and `std::vector`/`std::array`
   are always 1D, so a 2D buffer or subview cannot be copied directly
   from/to them. For a single element in a host-accessible buffer write it
@@ -266,6 +269,11 @@ onHost::wait(queue);
   take `concepts::IMdSpan auto` by value. Use `concepts::Dim<Type, N>` or
   `requires` clauses to enforce dimensionality and `ALPAKA_ASSERT_ACC` for
   runtime kernel assertions.
+- The value yielded by `onAcc::makeIdxMap` is an index value with the range
+  dimensionality. Use `for(auto idx : ...)` in generic/multidimensional code,
+  or bind all components (`auto [z, y, x]` for 3D). A single-name structured
+  binding such as `for(auto [idx] : ...)` only works for a 1D range; it fails
+  for 2D/multidimensional ranges.
 - `KernelBundle{kernel, args...}` binds the functor and its arguments. The
   accelerator is supplied by the runtime and is not listed in the bundle.
 - Preferred launch shape: `onHost::getFrameSpec(device, executor, extents)`
@@ -538,6 +546,11 @@ alpaka_finalize(myApp)
 - Passing more than one thread per block in a `ThreadSpec` for a sequential
   executor such as `exec::cpuSerial`; sequential executors require exactly one
   thread per block and throw otherwise.
+- Passing a raw host pointer directly to `memcpy`/`memset`/`fill`; wrap it
+  with `makeView(api::host, ptr, extents)` first.
+- Binding a multidimensional `makeIdxMap` value with a single-name structured
+  binding (`for(auto [idx] : ...)`) instead of `for(auto idx : ...)` or binding
+  every component; this only compiles for 1D ranges.
 - Copying between a 2D subview and a 1D view (or otherwise mismatched
   dimensionality); make both data storages match in dimension and extents, or
   use a matching-shape host buffer and extent.
