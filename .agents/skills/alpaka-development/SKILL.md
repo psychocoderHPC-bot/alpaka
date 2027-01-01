@@ -97,7 +97,12 @@ guessing the API.
   `Simd` is the aligned data-pack type, `MdSpan`/`View`/`SharedBuffer`
   implement the data-storage hierarchy, and pitches are byte strides. Keep
   N-dimensional and non-divisible slice/pitch behavior correct; generic memory
-  operations must support multidimensional extents and partial extents.
+  operations must support multidimensional extents and partial extents. Never
+  flatten multidimensional storage into linear pointer arithmetic in kernels:
+  flattening ignores row pitches, loses the compile-time alignment carried by
+  views, and is often slower. Kernel arguments are views/MdSpan (or owning
+  `SharedBuffer` handles, which `KernelBundle::makeAccessibleOnAcc` converts
+  to views automatically without a manual `getView()` call), not raw pointers.
 
 ## 3. Coding rules
 

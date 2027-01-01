@@ -103,6 +103,12 @@ matches their allowed execution domain; the tutorial terms chapter
   implementations in `algo/internal/`.
 - `mem/` contains `SharedBuffer`, standard-container traits (`std::vector`,
   `std::array` as host data sources), and managed deallocation helpers.
+  `SharedBuffer` owns lifetime-managed memory and `getView()`/`getSubView()`
+  expose views preserving extents, pitches, and compile-time alignment; do
+  not flatten multidimensional data into linear pointers or pass raw pointers
+  to kernels. `KernelBundle::makeAccessibleOnAcc` specializes `SharedBuffer`
+  to call `getView()` automatically during kernel argument binding, so users
+  pass owning buffers directly without a manual `getView()` call.
 
 `include/alpaka/onAcc/`:
 
