@@ -332,7 +332,10 @@ onHost::wait(queue);
   `all`, `activemask`. Use the reported warp size, not a hard-coded 32. All
   participating lanes must call the operation together. Outside a kernel,
   query the warp size from `device.getDeviceProperties().warpSize` or
-  `selector.getDeviceProperties(i).warpSize`.
+  `selector.getDeviceProperties(i).warpSize`. Map warp work with
+  `onAcc::makeIdxMap(acc, onAcc::worker::linearWarpsInGrid, ...)` or
+  `linearWarpsInBlock`/`linearThreadsInWarp`; do not derive per-warp output
+  indices from raw `acc[layer::block].idx()` when launching with `FrameSpec`.
 - Math: use `alpaka::math::*` inside and outside kernels, for example
   `math::sin`, `math::cos`, `math::sincos`, `math::pow`, `math::fma`,
   `math::rsqrt`, `math::min`, `math::max`, and constants from
@@ -367,7 +370,11 @@ argument, and support multidimensional buffers:
 - `onHost::transformReduce(queue, [exec,] neutralElement, out, reduceOp, transformOp, inputs...)`.
 - `onHost::concurrent<T>(queue, [exec,] extents, functor, buffers...)` where
   the functor receives `concepts::SimdPtr` arguments and writes through them
-  (`a = a.load() + b.load();`).
+  (`a = a.load() + b.load();`). Writable `SimdPtr` parameters must be taken by
+  value (`concepts::SimdPtr auto out`, not `concepts::SimdPtr auto const&`);
+  const propagation through spans blocks assignment to a `const&` output.
+  Read-only `SimdPtr` inputs can be taken as `concepts::SimdPtr auto const&`.
+  The same by-value rule applies to writable `IMdSpan` kernel arguments.
 - `onHost::inclusiveScan(queue, [exec,] out, in)` performs an inclusive scan;
   the optional scratch-buffer overload is
   `onHost::inclusiveScan(queue, [exec,] tmpBuffer, out, in)` with
