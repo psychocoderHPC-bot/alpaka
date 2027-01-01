@@ -1,0 +1,425 @@
+# alpaka API recipes (dev_v3.x)
+
+These snippets target the public `alpaka/alpaka.hpp` API. They are written to
+compile as C++20 host code. Use them as building blocks and keep the rules in
+the parent `SKILL.md` in mind.
+
+## Device selection and dispatch
+
+```cpp
+using namespace alpaka;
+
+auto selector = onHost::makeDeviceSelector(onHost::DeviceSpec{api::host, deviceKind::cpu});
+// Equivalent shorthand:
+// auto selector = api::host + deviceKind::cpu;
+
+if(selector.getDeviceCount() == 0)
+    return EXIT_FAILURE;
+
+auto device = selector.makeDevice(0);
+auto queue = device.makeQueue(); // non-blocking by default
+auto blockingQueue = device.makeQueue(queueKind::blocking);
+```
+
+Run an example once for every enabled backend. The callback must return `int`
+(`EXIT_SUCCESS` or `EXIT_FAILURE`), and `executeForEachIfHasDevice` skips
+backends with no available device:
+
+```cpp
+using namespace alpaka;
+
+auto run = [](auto const deviceSpec) -> int
+{
+    auto selector = onHost::makeDeviceSelector(deviceSpec);
+    if(!selector.isAvailable())
+        return EXIT_SUCCESS;
+    auto device = selector.makeDevice(0);
+    auto queue = device.makeQueue();
+    // ... allocate, launch, copy back, wait
+    return EXIT_SUCCESS;
+};
+
+return onHost::executeForEachIfHasDevice(
+    [=](auto const& deviceSpec) -> int { return run(deviceSpec); },
+    onHost::getDeviceSpecsFor(onHost::enabledApis));
+```
+
+For explicit device-spec and executor pairs use the form from the tutorial
+examples:
+
+```cpp
+return onHost::executeForEach(
+    [=](alpaka::concepts::BackendSpec auto const& backend) -> int
+    {
+        auto deviceSpec = onHost::DeviceSpec{backend};
+        auto selector = onHost::makeDeviceSelector(deviceSpec);
+        if(!selector.isAvailable())
+            return EXIT_SUCCESS;
+        auto executor = alpaka::getExecutor(backend);
+        // ... run with deviceSpec and executor
+        return EXIT_SUCCESS;
+    },
+    onHost::allBackends(onHost::enabledDeviceSpecs, exec::enabledExecutors));
+```
+
+## Buffers, views, copies
+
+```cpp
+using namespace alpaka;
+
+auto extents2D = Vec{64u, 32u};
+auto hostBuffer = onHost::allocHost<float>(extents2D);
+auto hostView = hostBuffer.getView();
+auto middle = hostBuffer.getSubView(Vec{8u, 4u}, Vec{16u, 8u});
+
+auto device = onHost::makeHostDevice();
+auto queue = device.makeQueue(queueKind::blocking);
+auto deviceBuffer = onHost::allocLike(device, hostBuffer);
+auto deviceView = deviceBuffer.getView();
+
+onHost::fill(queue, hostBuffer, 0.f);
+onHost::memcpy(queue, deviceBuffer, hostBuffer);
+onHost::memcpy(queue, hostBuffer, deviceView.getSubView(Vec{0u, 0u}, Vec{4u, 4u}));
+onHost::memset(queue, deviceBuffer, 0x00, Vec{2u, 2u}); // partial byte fill
+onHost::wait(queue);
+
+auto element = hostBuffer[Vec{1u, 2u}];
+auto oneDHostBuffer = onHost::allocHost<float>(size_t{4});
+auto scalar = oneDHostBuffer[0u]; // scalar indexing is only valid for 1D storage
+auto ptr = onHost::data(hostBuffer);
+auto pitches = onHost::getPitches(hostBuffer);
+```
+
+Use a view from an STL container:
+
+```cpp
+std::vector<float> hostData(1024, 1.f);
+auto hostDataView = makeView(hostData);
+auto deviceBuffer = onHost::allocLike(device, hostDataView);
+onHost::memcpy(queue, deviceBuffer, hostDataView);
+onHost::memcpy(queue, hostData, deviceBuffer); // STL container accepted as destination
+```
+
+Keep host containers alive until an asynchronous copy completes. For buffers
+that go out of scope while work is still queued, call
+`buffer.destructorWaitFor(queue);` before destruction.
+
+## Vector add kernel with `makeIdxMap`
+
+```cpp
+struct VectorAddKernel
+{
+    ALPAKA_FN_ACC void operator()(
+        onAcc::concepts::Acc auto const& acc,
+        concepts::IMdSpan auto out,
+        concepts::IDataSource auto const& lhs,
+        concepts::IDataSource auto const& rhs) const
+    {
+        ALPAKA_ASSERT_ACC(out.getExtents() == lhs.getExtents());
+        for(auto [i] : onAcc::makeIdxMap(acc, onAcc::worker::threadsInGrid, IdxRange{out.getExtents()}))
+            out[i] = lhs[i] + rhs[i];
+    }
+};
+
+size_t n = 293u;
+auto lhs = onHost::alloc<int>(device, n);
+auto rhs = onHost::allocLike(device, lhs);
+auto out = onHost::allocLike(device, lhs);
+std::vector<int> hostLhs(n), hostRhs(n), hostOut(n, -1);
+// ... fill hostLhs/hostRhs ...
+onHost::memcpy(queue, lhs, hostLhs);
+onHost::memcpy(queue, rhs, hostRhs);
+onHost::memset(queue, out, 0x00);
+
+auto frameSpec = onHost::getFrameSpec(device, exec::anyExecutor, Vec{n});
+queue.enqueue(frameSpec, KernelBundle{VectorAddKernel{}, out, lhs, rhs});
+onHost::memcpy(queue, hostOut, out);
+onHost::wait(queue);
+```
+
+For a 2D stencil kernel, iterate with `IdxRange{out.getExtents()}` and index
+with the resulting vector:
+
+```cpp
+struct FivePointAverageKernel
+{
+    ALPAKA_FN_ACC void operator()(
+        onAcc::concepts::Acc auto const& acc,
+        concepts::IMdSpan auto out,
+        concepts::IDataSource auto const& in) const
+    {
+        constexpr auto xDir = CVec<uint32_t, 0u, 1u>{};
+        constexpr auto yDir = CVec<uint32_t, 1u, 0u>{};
+        auto extents = out.getExtents();
+        for(auto idx : onAcc::makeIdxMap(acc, onAcc::worker::threadsInGrid, IdxRange{extents}))
+        {
+            if(idx.y() == 0u || idx.x() == 0u || idx.y() + 1u == extents.y() || idx.x() + 1u == extents.x())
+            {
+                out[idx] = in[idx];
+                continue;
+            }
+            out[idx] = (in[idx] + in[idx - yDir] + in[idx + yDir] + in[idx - xDir] + in[idx + xDir]) / 5;
+        }
+    }
+};
+```
+
+## Shared memory and block synchronization
+
+Static shared memory requires compile-time `CVec` extents and a unique id:
+
+```cpp
+struct ReverseChunkKernel
+{
+    ALPAKA_FN_ACC void operator()(
+        onAcc::concepts::Acc auto const& acc,
+        concepts::IMdSpan auto out,
+        concepts::IDataSource auto const& in,
+        concepts::CVector auto chunkExtents) const
+    {
+        auto chunk = onAcc::declareSharedMdArray<int, uniqueId()>(acc, chunkExtents);
+        for(auto chunkOffset : onAcc::makeIdxMap(
+                acc,
+                onAcc::worker::blocksInGrid,
+                IdxRange{Vec{0u}, static_cast<uint32_t>(out.getExtents().x()), chunkExtents}))
+        {
+            for(auto idx : onAcc::makeIdxMap(acc, onAcc::worker::threadsInBlock, IdxRange{chunkExtents}))
+                chunk[idx] = in[chunkOffset + idx];
+            onAcc::syncBlockThreads(acc);
+            for(auto idx : onAcc::makeIdxMap(acc, onAcc::worker::threadsInBlock, IdxRange{chunkExtents}))
+            {
+                auto reverseIdx = Vec{chunkExtents - 1u - idx.x()};
+                out[chunkOffset + idx] = chunk[reverseIdx];
+            }
+            onAcc::syncBlockThreads(acc); // protect next chunk overwrite
+        }
+    }
+};
+
+constexpr uint32_t dataExtent = 16u;
+constexpr uint32_t frameExtents = 4u;
+constexpr uint32_t chunkSize = frameExtents * 2u;
+auto chunkExtents = CVec<uint32_t, chunkSize>{};
+auto frameSpec = onHost::FrameSpec{alpaka::divCeil(dataExtent, chunkSize), frameExtents};
+queue.enqueue(frameSpec, KernelBundle{ReverseChunkKernel{}, outBuffer, inBuffer, chunkExtents});
+```
+
+A scalar shared variable must be bound by reference:
+
+```cpp
+auto& blockSum = onAcc::declareSharedVar<int, uniqueId()>(acc);
+```
+
+Dynamic shared memory:
+
+```cpp
+struct DynamicReverseKernel
+{
+    uint32_t dynSharedMemBytes;
+
+    ALPAKA_FN_ACC void operator()(
+        onAcc::concepts::Acc auto const& acc,
+        concepts::IMdSpan auto out,
+        concepts::IDataSource auto const& in,
+        uint32_t chunkSize) const
+    {
+        auto* chunk = onAcc::getDynSharedMem<int>(acc);
+        // ... use chunk[0..chunkSize-1]
+    }
+};
+
+queue.enqueue(frameSpec, KernelBundle{DynamicReverseKernel{chunkSize * sizeof(int)}, outBuffer, inBuffer, chunkSize});
+```
+
+When the byte count depends on the arguments or executor, specialize the trait
+instead of using the member:
+
+```cpp
+namespace alpaka::onHost::trait
+{
+    template<concepts::ThreadSpec T_Spec>
+    struct BlockDynSharedMemBytes<DynamicScaleKernel, T_Spec>
+    {
+        BlockDynSharedMemBytes(DynamicScaleKernel const&, T_Spec const& spec) : m_spec(spec) {}
+        uint32_t operator()(auto const& out, auto const& in, int factor, uint32_t chunkSize) const
+        {
+            alpaka::unused(out, in, factor);
+            return static_cast<uint32_t>(chunkSize * sizeof(int));
+        }
+    private:
+        T_Spec m_spec;
+    };
+}
+```
+
+## Atomics, fences, warp operations, math, intrinsics
+
+```cpp
+struct HistogramKernel
+{
+    ALPAKA_FN_ACC void operator()(
+        onAcc::concepts::Acc auto const& acc,
+        concepts::IDataSource auto const& input,
+        concepts::IMdSpan auto bins) const
+    {
+        for(auto i : onAcc::makeIdxMap(acc, onAcc::worker::threadsInGrid, IdxRange{input.getExtents()}))
+        {
+            auto const bin = input[i];
+            onAcc::atomicAdd(acc, &bins[bin], 1u, onAcc::scope::device);
+        }
+    }
+};
+
+// explicit operation tag form
+auto old = atomicOp<operation::Add>(acc, ptr, 1);
+auto previous = onAcc::atomicAdd(acc, ptr, 1);
+// other atomic functions: atomicSub, atomicMin, atomicMax, atomicExch,
+// atomicCas, atomicAnd, atomicOr, atomicXor
+
+// fences: scope::block, scope::device, scope::system; order::acquire, release, acqRel
+onAcc::memFence(acc, onAcc::scope::device, onAcc::order::release);
+
+// warp operations (use the runtime warp size, not 32)
+auto const warpSize = onAcc::warp::getSize(acc);
+auto const lane = onAcc::warp::getLaneIdx(acc);
+auto sum = onAcc::warp::shflDown(acc, value, offset);
+auto b = onAcc::warp::ballot(acc, predicate);
+auto anyTrue = onAcc::warp::any(acc, predicate);
+auto allTrue = onAcc::warp::all(acc, predicate);
+auto mask = onAcc::warp::activemask(acc);
+
+// math and bit intrinsics
+auto s = math::sin(argument);
+math::sincos(angle, sine, cosine);
+auto r = math::rsqrt(squaredLength);
+auto p = popcount(value);
+auto f = ffs(value);
+auto z = clz(value);
+```
+
+## Random numbers
+
+```cpp
+struct UniformRandomKernel
+{
+    ALPAKA_FN_ACC void operator()(onAcc::concepts::Acc auto const& acc, concepts::IMdSpan auto out, uint32_t seed)
+        const
+    {
+        auto const [threadIdxInGrid] = acc.getIdxWithin(onAcc::origin::grid, onAcc::unit::threads);
+        rand::engine::Philox4x32x10 engine(seed + threadIdxInGrid);
+        auto distribution = rand::distribution::UniformReal{0.0f, 1.0f, rand::interval::co};
+        for(auto [idx] : onAcc::makeIdxMap(acc, onAcc::worker::threadsInGrid, IdxRange{out.getExtents()}))
+            out[idx] = distribution(engine);
+    }
+};
+```
+
+`rand::interval::{co, oc, cc, oo}` select inclusive/exclusive bounds.
+`rand::distribution::NormalReal<float>{mean, stdDev}` provides a normal
+distribution. Seed each thread from the base seed plus its global thread index.
+
+## Events and timing
+
+```cpp
+auto queue0 = device.makeQueue();
+auto queue1 = device.makeQueue();
+int valueA = 0;
+auto event = device.makeEvent();
+
+queue0.enqueueHostFn([&] { valueA = 41; });
+queue0.enqueue(event);
+queue1.waitFor(event);
+queue1.enqueueHostFn([&] { valueA += 1; });
+onHost::wait(queue0);
+onHost::wait(queue1);
+bool done = event.isComplete();
+
+// timing must be enabled on both queue and event
+auto timedQueue = device.makeQueue(queueKind::nonBlocking, timing::enabled);
+auto start = device.makeEvent(timing::enabled);
+auto end = device.makeEvent(timing::enabled);
+timedQueue.enqueue(start);
+timedQueue.enqueue(frameSpec, KernelBundle{SomeKernel{}});
+timedQueue.enqueue(end);
+auto elapsed = onHost::getElapsedTime(start, end); // std::chrono::duration<double>
+```
+
+## Host algorithms
+
+```cpp
+// transform: default functor gets SIMD packs; scalar functor uses ScalarFunc
+struct SquareSimd
+{
+    ALPAKA_FN_ACC auto operator()(concepts::Simd auto const& v) const { return v * v; }
+};
+struct SquareScalar
+{
+    ALPAKA_FN_ACC auto operator()(int const& v) const -> float { return static_cast<float>(v * v); }
+};
+
+onHost::transform(queue, out, SquareSimd{}, in);                 // default executor
+onHost::transform(queue, exec::cpuSerial, out, SquareSimd{}, in); // explicit executor
+onHost::transform(queue, out, ScalarFunc{SquareScalar{}}, in);
+
+// stencil functor receives SimdPtr; pass interior subviews for halo safety
+struct SumNeighbors
+{
+    ALPAKA_FN_ACC auto operator()(concepts::SimdPtr auto const& in) const
+    {
+        using ResultType = ALPAKA_TYPEOF(in.load());
+        using Idx = typename ALPAKA_TYPEOF(in)::IdxType;
+        ResultType result = ResultType::fill(0);
+        result += in[Idx{-1, 0}].load();
+        result += in[Idx{0, 1}].load();
+        result += in[Idx{1, 0}].load();
+        result += in[Idx{0, -1}].load();
+        return result;
+    }
+};
+onHost::transform(
+    queue,
+    exec::cpuSerial,
+    outputBuffer.getView().getSubView(Vec{1, 1}, Vec{size - 2, size - 2}),
+    StencilFunc{SumNeighbors{}},
+    inputBuffer.getView().getSubView(Vec{1, 1}, Vec{size - 2, size - 2}));
+
+// iota, reduce, transformReduce, concurrent, inclusiveScan
+onHost::iota<int>(queue, 10, buffer);
+onHost::reduce(queue, 0, resultBuffer, std::plus{}, inputBuffer);
+onHost::transformReduce(queue, 0, resultBuffer, std::plus{}, MultiplyValues{}, input1, input2);
+onHost::concurrent<int>(queue, exec::cpuSerial, extents, MultiOutput{}, bufferA, bufferB, bufferC);
+auto tmp = onHost::alloc<std::byte>(device, onHost::getScanBufferSize<int>(inputBuffer.getExtents()));
+onHost::inclusiveScan(queue, exec::cpuSerial, tmp, outputBuffer, inputBuffer);
+```
+
+The `concurrent` functor receives `concepts::SimdPtr` arguments and writes
+through them (`a = a.load() + b.load();`). `inclusiveScan` also has
+`inclusiveScanInPlace`; use the scratch-buffer overload for explicit control.
+
+## Kernel function symbol and vendor interop
+
+```cpp
+namespace tutorial
+{
+    ALPAKA_FN_SYMBOL(VectorAdd);
+
+    ALPAKA_FN_ACC void alpakaFnDispatch(
+        VectorAdd,
+        onAcc::concepts::Acc auto const& acc,
+        concepts::IMdSpan auto out,
+        concepts::IDataSource auto const& lhs,
+        concepts::IDataSource auto const& rhs)
+    {
+        for(auto [i] : onAcc::makeIdxMap(acc, onAcc::worker::threadsInGrid, IdxRange{out.getExtents()}))
+            out[i] = lhs[i] + rhs[i];
+    }
+}
+
+queue.enqueue(frameSpec, KernelBundle{tutorial::VectorAdd{}, out, lhs, rhs});
+// or: tutorial::VectorAdd::call(queue, ...); for host functions
+```
+
+A host-side specialization can be added as
+`alpakaFnDispatch(VectorAdd::Spec<api::Host, deviceKind::Cpu>, queue, ...)`.
+To enqueue native code inside a queue order, use
+`queue.enqueueNativeFn([=](auto nativeQueue) { ... });`.

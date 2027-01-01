@@ -1,0 +1,181 @@
+# alpaka development architecture notes
+
+## Public umbrella and namespace split
+
+Application code includes `<alpaka/alpaka.hpp>`. That umbrella includes the
+public headers for APIs, host/device handles, algorithms, memory, SIMD, math,
+random, logging, and concepts.
+
+- `alpaka::` holds generic entities usable on host and accelerator (`Vec`,
+  `CVec`, `Simd`, `MdSpan`, `View`, `KernelBundle`, `math`, `operation`,
+  `rand`, `trait`, concepts).
+- `alpaka::onHost::` holds host-controller-only functionality: device selection,
+  queues, events, allocation, memory operations, host algorithms, and logging.
+- `alpaka::onAcc::` holds kernel-side functionality: accelerator queries,
+  index maps, shared memory, atomics, fences, warp operations, `SimdAlgo`, and
+  the `Acc` handle.
+
+Keep this boundary strict in library code. A function reachable from a kernel
+must not call host-only APIs (filesystem, exceptions from backend SDKs, host
+memory allocation, throwing host-only containers). Host helpers shared with
+device code need `ALPAKA_FN_HOST_ACC`; accelerator-only helpers use
+`ALPAKA_FN_ACC`; host-only code uses `ALPAKA_FN_HOST`.
+
+## API and backend layout
+
+`include/alpaka/api/`:
+
+- `api.hpp` defines `api::host`, `api::cuda`, `api::hip`, `api::oneApi`, the
+  list `onHost::apis`, and filtered `onHost::enabledApis`.
+- `concepts/api.hpp` defines the API concept; `executor.hpp` defines executor
+  tags (`exec::cpuSerial`, `cpuOmpBlocks`, `cpuTbbBlocks`, `gpuCuda`, `gpuHip`,
+  `oneApi`, `anyExecutor`) and executor lists.
+- `trait.hpp` defines backend-selected traits such as math/intrinsic
+  implementations, SIMD width (`GetArchSimdWidth`), pipeline count
+  (`GetNumPipelines`), cacheline size (`GetCachelineSize`), alignment
+  adjustment, and `IsExecutor`.
+- `generic.hpp` holds backend-independent fallbacks such as the SIMD fill
+  kernel and fill operation.
+- `host/` contains the CPU platform/device/queue/event implementation, tags,
+  hardware info, hwloc helpers, host block synchronization and shared-memory
+  storage, and executors under `exec/` (`Serial`, `OmpBlocks`, `TbbBlocks`).
+- `cuda/`, `hip/`, `oneApi/`, `syclGeneric/`, `unifiedCudaHip/` contain the
+  vendor-facing platform, device, queue, event, executor, memory-operation,
+  math, intrinsic, warp, atomic, and memory-fence implementations.
+- `host/`, `cuda/`, and `hip/` implement API tags; `oneApi` and
+  `syclGeneric` share SYCL-facing infrastructure; `unifiedCudaHip` contains
+  the shared CUDA/HIP runtime abstraction.
+
+`include/alpaka/onHost/`:
+
+- `DeviceSpec.hpp` and `DeviceSelector.hpp` select platforms and devices from
+  `(api, deviceKind)` combinations. `Device.hpp` wraps a backend handle and
+  exposes `makeQueue`, `makeEvent`, allocation, and `wait`.
+- `Queue.hpp` is a handle with `QueuePolicyList` policies (queue kind and
+  timing). `enqueue` accepts `ThreadSpec` or `FrameSpec` plus a `KernelBundle`
+  and routes to backend executors. `Event.hpp` and `EventPolicyList.hpp` model
+  events and timing policy compatibility.
+- `interface.hpp` defines public queries (`getExtents`, `getPitches`,
+  `getName`, `getStaticName`, `getNativeHandle`, `wait`, `waitFor`, etc.).
+  `internal/interface.hpp` defines the `Op` dispatch structs used by those
+  wrappers and by backend implementations.
+- `trait.hpp` contains host customization traits (`IsPlatformAvailable`,
+  `IsExecutorSupportedBy`, `IsDeviceSupportedBy`, `GetMaxThreadsPerBlock`,
+  `BlockDynSharedMemBytes`, `GetDynSharedMemBytes`, and companions).
+- `algo/` contains the public host algorithms (`transform`, `iota`, `reduce`,
+  `transformReduce`, `concurrent`, `scan`) and their internal kernel
+  implementations in `algo/internal/`.
+- `mem/` contains `SharedBuffer`, standard-container traits (`std::vector`,
+  `std::array` as host data sources), and managed deallocation helpers.
+
+`include/alpaka/onAcc/`:
+
+- `Acc.hpp` wraps a storage dictionary of layers and exposes
+  `getIdxWithin`, `getExtentsOf`, API/device-kind/executor queries, warp-size
+  access, `syncBlockThreads`, and shared-memory declarations.
+- `interface.hpp` defines `makeIdxMap` and related index-map entry points;
+  `internal/MakeIter.hpp`, `mem/FlatIdxContainer.hpp`, and
+  `mem/TiledIdxContainer.hpp` implement traversal and layout policies from
+  `traverse.hpp` and `layout.hpp`. `range.hpp` exposes lazy worker ranges.
+- `tag.hpp` defines origin/unit tags (`grid`, `block`, `thread`, `warp`;
+  `blocks`, `threads`, `warps`) and concepts. `WorkerGroup.hpp` holds worker
+  descriptors such as `threadsInGrid`, `blocksInGrid`, etc.
+- `internal/interface.hpp` defines `internalCompute` dispatch structs (`Sync`,
+  `SharedMemory`, `Atomic`, `GetIdxWithin`, `GetExtentsOf`, `MemoryFence`).
+  Backend traits/overloads implement them, often in `api/<backend>/` headers.
+- `SimdAlgo.hpp`, `internal/SimdConcurrent.hpp`, and
+  `internal/SimdTransformReduce.hpp` implement SIMD helper algorithms.
+- `atomic.hpp`, `memFence.hpp`, `memoryOrder.hpp`, `warp.hpp`, `range.hpp`,
+  and `globalMem.hpp` are the public accelerator-side facilities.
+
+`include/alpaka/mem/`:
+
+- The data-storage hierarchy is `IDataSource` -> `IMdSpan` -> `IView` ->
+  `IBuffer` under `mem/concepts/`. Implementations include `View.hpp`,
+  `MdSpan.hpp`, `MdSpanArray.hpp`, `IdxRange.hpp`, `DataPitches.hpp`,
+  `Alignment.hpp`, `BoundaryIter.hpp`, and index-container classes.
+- `Vec.hpp`/`CVec.hpp` provide runtime and compile-time index/extent vectors;
+  `Simd.hpp` and related headers provide aligned data packs.
+- Non-divisible pitches and subviews are correctness-sensitive; tests under
+  `test/unit/mem/` cover view creation, keep-alive, lifetime, const
+  correctness, pitches, and iterators.
+
+## Dispatch and extensibility mechanics
+
+- Host operation dispatch pattern:
+
+  ```cpp
+  struct SomeOp
+  {
+      template<typename... T_Params>
+      struct Op
+      {
+          auto operator()(/* backend handle */, /* args... */) const { /* ... */ }
+      };
+  };
+  ```
+
+  A public wrapper in `onHost/interface.hpp` or a feature header calls
+  `SomeOp::Op<...>{}(...)`. Backend handles either provide matching member
+  functions found by the generic `Op` or specialize `SomeOp::Op` for their
+  types. Add all backend paths and a generic path when the operation is
+  portable; keep dispatch declarations visible without pulling heavy backend
+  headers into unrelated code.
+
+- Accelerator operation dispatch uses `onAcc::internalCompute::OpStruct::Op<...>`
+  specializations from backend headers, reached through public wrappers in
+  `onAcc/interface.hpp` or `onAcc/Acc.hpp`.
+
+- Traits: specialize `alpaka::trait::*` or `alpaka::onHost::trait::*`
+  operation/trait structs. Existing traits use nested `Op` templates keyed by
+  API/device kind/executor/type. Search the repository for the trait name before
+  adding a new customization point.
+
+- Policies: compile-time tags derive from the category base or register with
+  `trait::IsPolicy` and are collected in `PolicyList`. Queue-kind and timing
+  policies are the canonical examples. A policy list can query members with
+  `hasPolicy` and categories with `search`; defaults are selected per category.
+
+- Function symbols: `ALPAKA_FN_SYMBOL(Name)` generates a symbol type with
+  `call(...)` and `Spec<Api, DeviceKind>` specializations. Overloads of
+  `alpakaFnDispatch(Name, ...)` provide the generic fallback and backend
+  specializations. This is the public extension route for host functions and
+  kernel entry points that need vendor-specific implementations.
+
+- Native queue tasks: `queue.enqueueNativeFn(fn)` injects backend-specific work
+  into the queue order; the function receives the native queue handle/ID.
+  Kernel-side native API calls must be guarded by the backend macros.
+
+## Build system map
+
+- Top-level `CMakeLists.txt` defines options and includes subdirectories for
+  tests, docs snippets, benchmarks, examples, header checks, and clang-tidy.
+- `cmake/alpakaCommon.cmake` performs compiler feature tests and dependency
+  discovery; `cmake/buildDependencies.cmake` fetches Catch2 v3.15.0 unless
+  `alpaka_SYSTEM_CATCH2=ON`; `cmake/finalize.cmake` defines
+  `alpaka_finalize(target)`; backend files handle CUDA/HIP/oneAPI/hwloc.
+- `CMakePresets.json` encodes supported compiler/backend/sanitizer matrices;
+  presets build under `build/<preset>`.
+- `test/CMakeLists.txt` turns each `.cpp` under `test/unit/**/` into a Catch2
+  executable named `unit_test_<folder>_<stem>` and registers tests with
+  `catch_discover_tests`, passing `-w NoAssertions`.
+- `docs/snippets/CMakeLists.txt` builds example snippets (including Catch2
+  tests with `docsTest.hpp`), cheatsheet tests, data-storage snippets, and a
+  separate FetchContent subproject configured at build time.
+- `headerCheck/` compiles each public header in isolation; `clangTidy/`
+  provides a static-analysis target; `sanitizer/` holds suppression files used
+  by sanitizer presets.
+
+## Sources of truth for API behavior
+
+- `docs/snippets/example/*.cpp` are compiled with `alpaka_DOCS=ON` and are the
+  closest executable reference for documented API usage.
+- `docs/source/tutorial/*.rst` and `docs/source/basic/*.rst` explain the design
+  and link snippet markers. `docs/source/basic/terms.rst` defines data-storage,
+  device, queue, and execution terms.
+- `test/unit/**/*.cpp` encode expected behavior and backend-agnostic test
+  patterns (`TEMPLATE_LIST_TEST_CASE` over `allBackends`).
+- `example/` and `benchmark/` demonstrate end-to-end application and benchmark
+  structure. Use them when a change affects real usage patterns.
+- `include/alpaka/core/config.hpp` is the source of truth for feature macros
+  and compiler/backend detection.

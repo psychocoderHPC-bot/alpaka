@@ -1,0 +1,364 @@
+---
+name: alpaka-usage
+description: Use when writing, modifying, building, or debugging C++ application code that uses the alpaka accelerator library (dev_v3.x / alpaka 3 API), including device and queue selection, buffers and views, kernels, shared memory, atomics, synchronization, host algorithms, SIMD, random numbers, and CMake integration. Do not use when editing the alpaka library source itself; use the alpaka-development skill for that.
+---
+
+# Using alpaka
+
+This skill covers the public API of alpaka `dev_v3.x` (alpaka 3). The library is
+header-only C++20. Include `<alpaka/alpaka.hpp>` and link the CMake target
+`alpaka::alpaka`.
+
+## 1. Hard rules
+
+- Host code is in `alpaka::onHost::*`. Kernel code is in `alpaka::onAcc::*` or
+  in `alpaka::*` helpers usable in both domains. Never call `onHost` functions
+  from a kernel.
+- Every function called on the accelerator, including kernel functors and
+  helpers they call, must be marked `ALPAKA_FN_ACC` (or `ALPAKA_FN_HOST_ACC`
+  when shared by host and device). Host-only helpers use `ALPAKA_FN_HOST`.
+- A kernel is a function object whose `operator()` is `const`, returns `void`,
+  takes `onAcc::concepts::Acc auto const& acc` as its first parameter, and is
+  trivially copyable. Kernel arguments are passed by value and must be
+  trivially copyable; pass buffers/views as handles, never raw host pointers or
+  references.
+- A buffer is not initialized. Copy inputs to the device before launch and copy
+  results back before reading them. Wait for a non-blocking queue before
+  touching host data that queued operations write.
+- Use `onAcc::makeIdxMap` inside kernels. Do not hard-code thread/block counts
+  or assume a fixed number of threads per block; sequential executors run one
+  thread per block.
+- Keep `using namespace alpaka;` out of global namespace in headers. Use it in
+  a function or a local namespace in examples.
+- Compile as C++20. Prefer CMake integration over hand-written compile flags.
+
+## 2. Minimal complete program
+
+```cpp
+#include <alpaka/alpaka.hpp>
+
+#include <cstdint>
+#include <functional>
+#include <iostream>
+
+int main()
+{
+    using namespace alpaka;
+
+    auto device = onHost::makeDeviceSelector(api::host, deviceKind::cpu).makeDevice(0);
+    auto queue = device.makeQueue();
+
+    uint32_t const n = 128u;
+    auto lhs = onHost::alloc<double>(device, n);
+    auto rhs = onHost::allocLike(device, lhs);
+    auto result = onHost::allocUnified<double>(device, 1u);
+
+    onHost::iota(queue, 1.0, lhs);
+    onHost::fill(queue, rhs, 42.0);
+    onHost::transformReduce(queue, 0.0, result, std::plus{}, std::multiplies{}, lhs, rhs);
+    onHost::wait(queue);
+
+    std::cout << "Result=" << result[0] << '\n';
+}
+```
+
+## 3. Devices, executors, queues, events
+
+- Device specification: `onHost::DeviceSpec{api::host, deviceKind::cpu}`; APIs
+  are `api::host`, `api::cuda`, `api::hip`, `api::oneApi`; device kinds are
+  `deviceKind::cpu`, `deviceKind::numaCpu`, `deviceKind::nvidiaGpu`,
+  `deviceKind::amdGpu`, `deviceKind::intelGpu`.
+- Select with `auto selector = onHost::makeDeviceSelector(spec);`, or the
+  shorthand `auto selector = api::host + deviceKind::cpu;`, or
+  `onHost::DeviceSelector{spec}`. Check `selector.getDeviceCount()` or
+  `selector.isAvailable()` before `selector.makeDevice(index)`; do not call
+  `makeDevice` when the count is zero. `selector.getDeviceProperties(i)` works
+  without creating a device. `onHost::makeHostDevice()` is a shortcut for host
+  CPU device 0.
+- Executors are tags: `exec::cpuSerial`, `exec::cpuOmpBlocks`,
+  `exec::cpuTbbBlocks`, `exec::gpuCuda`, `exec::gpuHip`, `exec::oneApi`,
+  `exec::anyExecutor` (pick a suitable enabled executor). `exec::anyExecutor`
+  and `exec::enabledExecutors` are values/lists, not a device.
+- Iterate over available backends with `onHost::enabledApis`,
+  `onHost::enabledDeviceSpecs`, `onHost::allBackends(onHost::enabledDeviceSpecs, exec::enabledExecutors)`,
+  `onHost::getDeviceSpecsFor(onHost::enabledApis)`, or
+  `onHost::executeForEach(lambda, list)` (the lambda must return `int`:
+  `EXIT_SUCCESS` or `EXIT_FAILURE`). Use `onHost::executeForEachIfHasDevice`
+  when the callback takes a device specification and should be skipped when no
+  device exists.
+- `auto queue = device.makeQueue();` defaults to `queueKind::nonBlocking`.
+  Use `device.makeQueue(queueKind::blocking)` for a blocking queue. Enable
+  timing with `device.makeQueue(queueKind::nonBlocking, timing::enabled)` and
+  time with `device.makeEvent(timing::enabled)` plus
+  `onHost::getElapsedTime(start, end)`.
+- Host tasks: `queue.enqueueHostFn(fn)` and
+  `queue.enqueueHostFnDeferred(fn)`. Synchronize a queue with
+  `onHost::wait(queue)`; a queue is a handle and its destruction waits for its
+  work.
+- Events: `auto event = device.makeEvent();`, `queue.enqueue(event);`,
+  `queue1.waitFor(event);`, `event.isComplete()`, `onHost::wait(event)`.
+  A timing-enabled event can only be enqueued on a timing-enabled queue.
+
+## 4. Memory, buffers, views
+
+- Data-storage hierarchy: `IDataSource` (readable, can be a generator) ->
+  `IMdSpan` (read/write pointer, no lifetime ownership) -> `IView` (adds API
+  information) -> `IBuffer` (owns/tracks lifetime). Buffers are handles;
+  copying a buffer handle is shallow, use `onHost::memcpy` for data copies.
+- Allocate:
+  - `onHost::alloc<T>(device, extents)` device buffer.
+  - `onHost::allocHost<T>(extents)` host buffer.
+  - `onHost::allocLike(device, source)` same value type and extents, not a
+    data copy; `onHost::allocHostLike(source)` host variant.
+  - `onHost::allocMapped<T>(device, extents)` host memory device-accessible;
+    `onHost::allocUnified<T>(device, extents)` unified memory;
+    `onHost::allocDeferred<T>(queue, extents)` cached temporary allocation
+    valid after the queue processes the allocation.
+- Extents can be a scalar for 1D (`size_t`, `uint32_t`) or a vector
+  (`Vec{2u, 3u}` / `CVec<...>`). For 2D and higher the index type is the
+  vector value type. Every extent must be `>= 1`.
+- Views: `makeView(hostVector)`, `makeView(hostArray)`,
+  `makeView(api::host, ptr, extents)` (or another API), `buffer.getView()`,
+  `buffer.getSubView(offset, extents)`, `view.getSubView(offset, extents)`.
+  Views do not own memory; keep the source alive.
+- Query and access: `buffer.getExtents()`, `onHost::getExtents(x)`,
+  `onHost::data(buffer)` or `buffer.data()`, `onHost::getPitches(buffer)`,
+  `onHost::getAlignment(x)`, and `buffer[idx]`. A 1D element access takes a
+  scalar or `Vec{idx}`; a multidimensional access takes a matching vector
+  index (for example `out[Vec{y, x}]`). Iterate over buffer elements with
+  range-for where the element type is a scalar view.
+- Memory operations on a queue support buffers and views:
+  `onHost::memcpy(queue, dst, src)` and
+  `onHost::memcpy(queue, dst, src, extents)` (partial copy),
+  `onHost::memset(queue, dst, byteValue)` and
+  `onHost::memset(queue, dst, byteValue, extents)` (byte fill),
+  `onHost::fill(queue, dst, value)` (element fill). STL vectors and arrays are
+  modeled as host data sources and may be passed directly to `memcpy`; wrap
+  them with `makeView` when an explicit view is needed or when passing them to
+  a kernel or algorithm.
+- Lifetime rules: a buffer may be destroyed while queued work uses it only
+  after `buffer.destructorWaitFor(queue)` or after `onHost::wait(queue)`. For
+  asynchronous copies keep the source host container alive until
+  synchronization. Do not use a deferred buffer before its allocation task has
+  executed.
+
+## 5. Vectors and indexing
+
+- `Vec{...}` is a runtime vector; `CVec<T, ...>{}` is compile-time valued and
+  required where extents must be compile-time constants (static shared memory).
+  Dimension order is C/C++ row-major: `Vec{z, y, x}` with `x` fastest. Access
+  via `[0]` (slowest) or `.z()`, `.y()`, `.x()`, and destructure with
+  `auto [z, y, x] = v;`. `dim()`, `product()`, `sum()`, `fill(value)`,
+  `rAssign()` are available.
+- Convert linear and multidimensional indices with
+  `linearize(extents, idx)` and `mapToND(extents, linearIdx)`. Use
+  `IdxRange{extents}`, `IdxRange{begin, end}`, or
+  `IdxRange{begin, end, step}` to describe iteration ranges.
+- `divCeil(a, b)` and `divExZero(a, b)` divide vectors/scalars; `pCast<T>(v)`
+  casts all components. Generic code should use
+  `concepts::Vector auto`, `concepts::CVector auto`, and
+  `std::integral auto` rather than hard-coded vector types.
+- `Simd<T, N>` is for aligned vector data in user code; `Vec` is for indices
+  and extents. Actions on `Simd` values use the same arithmetic operators.
+
+## 6. Kernels and launch
+
+```cpp
+struct AddKernel
+{
+    ALPAKA_FN_ACC void operator()(
+        onAcc::concepts::Acc auto const& acc,
+        concepts::IMdSpan auto out,
+        concepts::IDataSource auto const& lhs,
+        concepts::IDataSource auto const& rhs) const
+    {
+        ALPAKA_ASSERT_ACC(out.getExtents() == lhs.getExtents());
+        for(auto [i] : onAcc::makeIdxMap(acc, onAcc::worker::threadsInGrid, IdxRange{out.getExtents()}))
+            out[i] = lhs[i] + rhs[i];
+    }
+};
+
+auto frameSpec = onHost::getFrameSpec(device, exec::anyExecutor, extents);
+queue.enqueue(frameSpec, KernelBundle{AddKernel{}, outBuffer, lhsBuffer, rhsBuffer});
+onHost::wait(queue);
+```
+
+- Inputs should take `concepts::IDataSource auto const&` (or
+  `IMdSpan auto const&` when writable access is not needed). Writable outputs
+  take `concepts::IMdSpan auto` by value. Use `concepts::Dim<Type, N>` or
+  `requires` clauses to enforce dimensionality and `ALPAKA_ASSERT_ACC` for
+  runtime kernel assertions.
+- `KernelBundle{kernel, args...}` binds the functor and its arguments. The
+  accelerator is supplied by the runtime and is not listed in the bundle.
+- Preferred launch shape: `onHost::getFrameSpec(device, executor, extents)`
+  returns a `FrameSpec` suited to `makeIdxMap`. Manual shapes are
+  `onHost::FrameSpec{numFrames, frameExtents, executor}`; `numFrames` and
+  `frameExtents` are vectors/scalars and may be `CVec` when compile-time shape
+  is needed. `FrameSpec` describes logical parallelism, not exact block/thread
+  counts.
+- Use `onHost::ThreadSpec{numBlocks, numThreadsPerBlock, executor}` only for
+  deliberate raw thread-index kernels. Check `isSeqExecutor(exec)` before
+  assuming more than one thread per block. Kernels must remain correct for any
+  thread count.
+- Worker groups for `onAcc::makeIdxMap`: `onAcc::worker::threadsInGrid`,
+  `onAcc::worker::linearThreadsInGrid`, `onAcc::worker::blocksInGrid`,
+  `onAcc::worker::linearBlocksInGrid`, `onAcc::worker::threadsInBlock`,
+  `onAcc::worker::linearThreadsInBlock`, `onAcc::worker::linearWarpsInGrid`,
+  `onAcc::worker::linearWarpsInBlock`, `onAcc::worker::linearThreadsInWarp`.
+  Traversal defaults to `traverse::flat` (or tiled for 1D ranges); pass
+  `onAcc::traverse::tiled` explicitly when reusing a fixed thread/data mapping.
+  `onAcc::range::threadsInBlock` and similar lazy ranges describe the current
+  worker extent.
+- Raw index queries: `acc.getIdxWithin(onAcc::origin::grid, onAcc::unit::threads)`,
+  `acc.getExtentsOf(...)`; `acc[layer::thread].idx()/count()` and
+  `acc[layer::block].idx()/count()` are available for explicit CUDA-like code.
+  `onAcc::origin::{grid, block, thread, warp}` and
+  `onAcc::unit::{blocks, threads, warps}` are the tag types. Prefer
+  `makeIdxMap` over manual index formulas.
+
+## 7. In-kernel facilities
+
+- Shared block synchronization: `onAcc::syncBlockThreads(acc);`. Synchronize
+  after producers write shared data and before the next chunk overwrites it.
+- Static shared memory: `auto& s = onAcc::declareSharedVar<T, uniqueId()>(acc);`
+  for a scalar (store as reference) and
+  `auto s = onAcc::declareSharedMdArray<T, uniqueId()>(acc, cvecExtents);` for
+  an array; `uniqueId()` or `__COUNTER__` must be unique per declaration in the
+  kernel. Extents must be `CVec` (compile-time). Shared memory starts
+  uninitialized.
+- Dynamic shared memory: `auto* p = onAcc::getDynSharedMem<T>(acc);`. Tell
+  alpaka the byte count by adding a public `uint32_t dynSharedMemBytes` member
+  to the kernel object, or by specializing
+  `alpaka::onHost::trait::BlockDynSharedMemBytes<Kernel, ThreadSpec>` for
+  argument-dependent sizes. The trait takes precedence over the member. The
+  kernel is responsible for bounds.
+- Atomics: `onAcc::atomicAdd(acc, &dst, value)` (optional scope argument, for
+  example `onAcc::scope::device`), plus `atomicSub`, `atomicMin`, `atomicMax`,
+  `atomicExch`, `atomicCas`, `atomicAnd`, `atomicOr`, `atomicXor`, and
+  `atomicOp<operation::Add>(acc, ptr, value)`. Scopes are `scope::block`,
+  `scope::device`, `scope::system`.
+- Memory fences: `onAcc::memFence(acc, onAcc::scope::device, onAcc::order::release)`
+  with orders `acquire`, `release`, `acqRel`.
+- Warp operations: `onAcc::warp::getSize(acc)`, `getLaneIdx(acc)`,
+  `shfl`, `shflDown`, `shflUp`, `shflXor`, `ballot`, `any`, `all`,
+  `activemask`. Use the reported warp size, not a hard-coded 32. All
+  participating lanes must call the operation together.
+- Math: use `alpaka::math::*` inside and outside kernels, for example
+  `math::sin`, `math::cos`, `math::sincos`, `math::pow`, `math::fma`,
+  `math::rsqrt`, `math::min`, `math::max`, and constants from
+  `alpaka::math::constants`. Bit intrinsics: `popcount(v)`, `ffs(v)`, `clz(v)`.
+- Random numbers: construct `rand::engine::Philox4x32x10 engine(seed + threadIdxInGrid);`
+  per thread and use distributions such as
+  `rand::distribution::UniformReal{lo, hi, rand::interval::co}` (interval tags
+  `co`, `oc`, `cc`, `oo`) and
+  `rand::distribution::NormalReal<T>{mean, stdDev}`; call `distribution(engine)`.
+  Never share an engine across threads.
+- SIMD algorithm helper: `onAcc::SimdAlgo{onAcc::worker::threadsInGrid}.concurrent(acc, extents, functor, buffers...)`
+  where the functor receives `concepts::SimdPtr` arguments and uses
+  `.load()`.
+
+## 8. Host-side algorithms
+
+All algorithms run through a queue, optionally take an executor as the second
+argument, and support multidimensional buffers:
+
+- `onHost::transform(queue, [exec,] out, functor, inputs...)` and
+  `onHost::transform(queue, [exec,] out, ScalarFunc{functor}, inputs...)`.
+  The default functor operates on `concepts::Simd` packs; `ScalarFunc` calls it
+  with scalar element values. For stencil access use
+  `StencilFunc{functor}`; the functor receives `concepts::SimdPtr` arguments
+  supporting relative offsets (`in[Vec{-1, 0}].load()`). Pass interior subviews
+  so halo accesses stay in bounds.
+- `onHost::iota<T>(queue, [exec,] startValue, out)` fills with a linear
+  sequence (fastest in the last dimension).
+- `onHost::fill(queue, out, value)` and `onHost::memcpy`/`memset` as above.
+- `onHost::reduce(queue, [exec,] neutralElement, out, binaryOp, inputs...)`
+  writes the result into `out[0]`.
+- `onHost::transformReduce(queue, [exec,] neutralElement, out, reduceOp, transformOp, inputs...)`.
+- `onHost::concurrent<T>(queue, [exec,] extents, functor, buffers...)` where
+  the functor receives `concepts::SimdPtr` arguments and writes through them
+  (`a = a.load() + b.load();`).
+- `onHost::inclusiveScan(queue, [exec,] tmpBuffer, out, in)` with
+  `tmpBuffer = onHost::alloc<std::byte>(device, onHost::getScanBufferSize<T>(extents))`.
+- Generators implement the data-source interface and can be passed as inputs.
+  For example `LinearizedIdxGenerator{extents}` supplies linear indices and
+  works with `transform`.
+- Functor signatures used by these algorithms must be `ALPAKA_FN_ACC` and
+  accept/return the matching SIMD or scalar wrapper types required by the
+  chosen wrapper.
+
+## 9. Extensible function symbols and vendor interop
+
+- Define a dispatched function with `ALPAKA_FN_SYMBOL(Name);` and overloads
+  named `alpakaFnDispatch(Name, args...)` in the same namespace. A generic
+  overload provides the portable fallback; overloads whose first argument is
+  `Name::Spec<api::X, deviceKind::Y>` specialize for a backend. Call it with
+  `Name::call(queue, args...)` or `Name{}(args...)`.
+- To submit a native backend operation while preserving queue order, use
+  `queue.enqueueNativeFn([=](auto nativeQueue) { ... });` (the native queue
+  handle/ID is passed by alpaka). Inside a kernel, native API code must be
+  guarded by `ALPAKA_LANG_CUDA`, `ALPAKA_LANG_HIP`, or `ALPAKA_LANG_SYCL` /
+  `ALPAKA_LANG_ONEAPI`. Do not let unguarded native calls reach other backends.
+
+## 10. Building an application
+
+CMake (minimum 3.25) with alpaka installed or as a subdirectory:
+
+```cmake
+find_package(alpaka REQUIRED)
+add_executable(myApp main.cpp)
+target_link_libraries(myApp PRIVATE alpaka::alpaka)
+alpaka_finalize(myApp)
+```
+
+Alternative without installation:
+
+```cmake
+add_subdirectory(<path-to-alpaka> "${CMAKE_BINARY_DIR}/alpaka")
+target_link_libraries(myApp PRIVATE alpaka::alpaka)
+alpaka_finalize(myApp)
+```
+
+- Enable dependencies with `-Dalpaka_DEP_OMP=ON` (default CPU host
+  multithreading when OpenMP is found), `-Dalpaka_DEP_TBB=ON`,
+  `-Dalpaka_DEP_CUDA=ON`, `-Dalpaka_DEP_HIP=ON`, `-Dalpaka_DEP_ONEAPI=ON`,
+  and `-Dalpaka_DEP_HWLOC=ON` for `deviceKind::numaCpu`.
+- Build examples/tests of the alpaka repository with
+  `-Dalpaka_EXAMPLES=ON -Dalpaka_TESTS=ON`, or use a preset such as
+  `cmake --preset rel-host-cpu-gcc`.
+- For a direct compiler invocation use `-std=c++20 -I<alpaka>/include`. The
+  library header detects OpenMP/TBB/hwloc from headers; if those headers are
+  present without their link flags define `ALPAKA_DISABLE_TBB` (and provide
+  hwloc linkage or use CMake) rather than assuming they are unused.
+- The default host CPU backend (`api::host`, `deviceKind::cpu`,
+  `exec::cpuSerial`) needs no accelerator SDK.
+
+## 11. Common mistakes to check
+
+- Forgetting `onHost::wait(queue)` before reading host results from a
+  non-blocking queue, or copying results to host before `memcpy` completes.
+- Calling `onHost::makeDeviceSelector(...).makeDevice(0)` without checking the
+  device count.
+- Using `ThreadSpec` together with `makeIdxMap` expectations, or writing a
+  kernel that assumes a fixed number of threads/blocks. Use `FrameSpec` and
+  `makeIdxMap` unless raw thread control is required.
+- Passing a writable output as `IMdSpan auto const&` (const propagation blocks
+  writes) or passing a buffer by reference into a kernel argument list.
+- Taking a shared scalar with `auto` instead of `auto&`, which creates a
+  thread-local copy.
+- Forgetting `onAcc::syncBlockThreads(acc)` around shared-memory reuse.
+- Omitting the `uniqueId()`/`__COUNTER__` id on shared declarations.
+- Reading uninitialized buffers (allocation does not zero memory).
+- Treating `Vec` dimension order as `[x, y, z]`; it is `[z, y, x]` with `x`
+  fastest.
+
+## 12. Reference files
+
+- `references/api-recipes.md` beside this file contains complete snippets for
+  buffers/views, kernels with shared memory and atomics, events and timing,
+  algorithms, random numbers, and CMake options.
+- `references/build-and-run.md` beside this file lists build presets, CMake
+  options, and the example/benchmark/tutorial locations in the alpaka
+  repository.
+- For developing alpaka itself, load the `alpaka-development` skill; it points
+  back to this usage skill for the public API contract.
