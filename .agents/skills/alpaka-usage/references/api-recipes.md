@@ -455,6 +455,28 @@ onHost::transformReduce(queue, 0, resultBuffer, std::plus{}, MultiplyValues{}, i
 // operands with an ADL alpakaAtomicInvoke overload). The transform functor may
 // be a Simd functor or ScalarFunc{a scalar-only functor}; ScalarFunc does not
 // make a scalar-only reduceOp work.
+
+// Custom associative reduction functor with ADL atomic invoke:
+namespace user
+{
+    struct Sum
+    {
+        constexpr auto operator()(auto const& a, auto const& b) const
+        {
+            return a + b;
+        }
+    };
+
+    constexpr void alpakaAtomicInvoke(
+        user::Sum,
+        alpaka::onAcc::concepts::Acc auto const& acc,
+        auto* inOut,
+        auto&&... args)
+    {
+        alpaka::onAcc::atomicAdd(acc, inOut, ALPAKA_FORWARD(args)...);
+    }
+}
+// onHost::reduce(queue, 0, resultBuffer, user::Sum{}, inputBuffer);
 onHost::concurrent<int>(queue, exec::cpuSerial, extents, MultiOutput{}, bufferA, bufferB, bufferC);
 auto tmp = onHost::alloc<std::byte>(device, onHost::getScanBufferSize<int>(inputBuffer.getExtents()));
 onHost::inclusiveScan(queue, exec::cpuSerial, tmp, outputBuffer, inputBuffer);

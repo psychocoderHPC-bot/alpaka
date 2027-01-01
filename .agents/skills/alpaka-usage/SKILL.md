@@ -379,11 +379,17 @@ argument, and support multidimensional buffers:
   const propagation through spans blocks assignment to a `const&` output.
   Read-only `SimdPtr` inputs can be taken as `concepts::SimdPtr auto const&`.
   The same by-value rule applies to writable `IMdSpan` kernel arguments.
-- `onHost::inclusiveScan(queue, [exec,] out, in)` performs an inclusive scan;
-  the optional scratch-buffer overload is
-  `onHost::inclusiveScan(queue, [exec,] tmpBuffer, out, in)` with
+- `onHost::inclusiveScan(queue, exec, out, in)` performs an inclusive scan;
+  the scratch-buffer overload is
+  `onHost::inclusiveScan(queue, exec, tmpBuffer, out, in)` with
   `tmpBuffer = onHost::alloc<std::byte>(device, onHost::getScanBufferSize<T>(extents))`.
-  In-place scan is `onHost::inclusiveScanInPlace(queue, [exec,] buffer)`.
+  In-place scan is `onHost::inclusiveScanInPlace(queue, exec, buffer)`, and the
+  scratch form is
+  `onHost::inclusiveScanInPlace(queue, exec, tmpBuffer, buffer)`. Unlike
+  `transform`, `iota`, `reduce`, `transformReduce`, and `concurrent`, the scan
+  functions always require an explicit executor argument (`exec::cpuSerial`,
+  `exec::anyExecutor`, or another executor); there is no overload that omits
+  the executor.
 - Generators implement the data-source interface and can be passed as inputs.
   For example `LinearizedIdxGenerator{extents}` supplies linear indices and
   works with `transform`.
@@ -398,8 +404,10 @@ argument, and support multidimensional buffers:
   `operator()(auto const&, auto const&)` (or equivalent constrained overloads
   covering scalar and Simd) and provide an ADL-visible overload of
   `alpaka::onAcc::atomic::alpakaAtomicInvoke(MyReduceFn, onAcc::concepts::Acc auto const& acc, auto* inOut, auto&&... args)`
-  in the functor's namespace. `ScalarFunc{...}` does NOT make a scalar-only
-  binary reduction functor work.
+  in the functor's namespace (use `auto* inOut, auto&&... args`, not fixed
+  scalar types, because the shared reduction value can be a SIMD pack).
+  `ScalarFunc{...}` does NOT make a scalar-only binary reduction functor work.
+  A complete working pattern is in `references/api-recipes.md`.
 - The element-wise transform functor of `transform` or the transform step of
   `transformReduce` may operate on `concepts::Simd` packs, or be wrapped in
   `ScalarFunc{...}` if it accepts plain scalar values. `std::multiplies{}` is
@@ -510,6 +518,9 @@ alpaka_finalize(myApp)
 - Using `std::multiplies{}` as the reduction functor of `reduce`/
   `transformReduce` without a matching `alpakaAtomicInvoke` overload; it works
   as an element-wise transform functor, not as a reduction functor.
+- Omitting the executor argument from `inclusiveScan`/`inclusiveScanInPlace`;
+  every scan overload requires an explicit executor, unlike the other host
+  algorithms.
 - Using raw `acc[layer::block]`/`acc[layer::thread]` indices with `FrameSpec`
   when the kernel must cover all frames; `FrameSpec` does not guarantee the
   physical block/thread mapping. Use `makeIdxMap` or an explicit `ThreadSpec`.
