@@ -29,6 +29,15 @@ header-only C++20. Include `<alpaka/alpaka.hpp>` and link the CMake target
   in `alpaka::*` helpers usable in both domains. Never call `onHost` functions
   from a kernel. The namespace tells you where an object or function is
   usable; the tutorial terms chapter describes this contract.
+- Never flatten multidimensional data into linear pointer arithmetic or pass
+  raw pointers into kernels. Keep multidimensional extents and row pitches and
+  index with `Vec`/`CVec`, `View`/`MdSpan`, or multidimensional `makeIdxMap`.
+  Flattening ignores row pitches and is often slower; raw pointers also lose
+  the compile-time alignment carried by views. Passing a lifetime-managed
+  `SharedBuffer` directly as a kernel argument is enough: `KernelBundle`
+  converts it to a `View` automatically via `makeAccessibleOnAcc`, so do not
+  call `.getView()` just to pass a buffer to a kernel. Use `getView()`/
+  `getSubView()` when you need an explicit slice or reusable view.
 - Alpaka interfaces use concept-constrained abbreviated templates such as
   `concepts::IMdSpan auto out`, `concepts::IDataSource auto const& in`, and
   `onAcc::concepts::Acc auto const& acc`. The template type is deduced from
@@ -192,6 +201,15 @@ int main()
   scalar or `Vec{idx}`; a multidimensional access takes a matching vector
   index (for example `out[Vec{y, x}]`). Iterate over buffer elements with
   range-for where the element type is a scalar view.
+- Never flatten multidimensional storage to a linear pointer in kernel code
+  or pass raw pointers as kernel arguments: flattening ignores row pitches and
+  loses compile-time alignment information, and is often slower. Pass
+  `View`/`MdSpan` handles (or owning `SharedBuffer` handles directly) and keep
+  multidimensional indexing with `Vec` or `makeIdxMap`. `SharedBuffer`
+  arguments are converted to views automatically by `KernelBundle`; calling
+  `getView()` before passing a buffer to a kernel is unnecessary. Raw
+  `.data()`/`onHost::data` pointers belong only at host/native/SIMD boundaries
+  where a pointer is required.
 - Memory operations on a queue support buffers and views:
   `onHost::memcpy(queue, dst, src)` and
   `onHost::memcpy(queue, dst, src, extents)` (partial copy),
@@ -284,8 +302,11 @@ onHost::wait(queue);
   or bind all components (`auto [z, y, x]` for 3D). A single-name structured
   binding such as `for(auto [idx] : ...)` only works for a 1D range; it fails
   for 2D/multidimensional ranges.
-- `KernelBundle{kernel, args...}` binds the functor and its arguments. The
-  accelerator is supplied by the runtime and is not listed in the bundle.
+- `KernelBundle{kernel, args...}` binds the functor and its arguments and
+  applies `onHost::makeAccessibleOnAcc` to each argument; a `SharedBuffer`
+  argument is converted to a `View` automatically, so passing it directly is
+  correct and `.getView()` is not required. The accelerator is supplied by the
+  runtime and is not listed in the bundle.
 - Always prefer `FrameSpec` for kernel launches, including reductions,
   shared-memory kernels, and benchmarks. `onHost::getFrameSpec(device,
   executor, extents)` returns a `FrameSpec` suited to `makeIdxMap`; manual
@@ -568,6 +589,12 @@ alpaka_finalize(myApp)
 - Passing more than one thread per block in a `ThreadSpec` for a sequential
   executor such as `exec::cpuSerial`; sequential executors require exactly one
   thread per block and throw otherwise.
+- Passing raw pointers as kernel arguments or flattening multidimensional
+  buffers into linear pointer arithmetic; pass `View`/`MdSpan` or a
+  `SharedBuffer` handle and keep multidimensional `Vec`/`makeIdxMap` indexing
+  so pitches and compile-time alignment are preserved.
+- Calling `buffer.getView()` before passing a `SharedBuffer` to `KernelBundle`
+  or a kernel; owning buffer arguments are converted to views automatically.
 - Passing a raw host pointer directly to `memcpy`/`memset`/`fill`; wrap it
   with `makeView(api::host, ptr, extents)` first.
 - Binding a multidimensional `makeIdxMap` value with a single-name structured
