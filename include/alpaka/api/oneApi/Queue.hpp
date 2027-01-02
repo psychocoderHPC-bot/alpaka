@@ -199,143 +199,48 @@ namespace alpaka::onHost::internal
 
             sycl::event ev;
 
-            if constexpr(dim == 2u)
+            using ValueType = alpaka::GetValueType_t<T_Dest>;
+            size_t const elementBytes = sizeof(ValueType);
+
+            /* Start with the fastest dimension and merge slower dimensions while both views have
+             * packed pitches. The resulting block contains no padding and can be copied with one
+             * memcpy per outer index. If the fastest dimension is not packed, copy one element
+             * at a time.
+             */
+            size_t blockBytes = elementBytes;
+            uint32_t blockDims = 0u;
+            if(destPitch[dim - 1u] == elementBytes && srcPitch[dim - 1u] == elementBytes)
             {
-                ev = sycl_queue.ext_oneapi_memcpy2d(
-                    destPtr,
-                    destPitch.y(),
-                    srcPtr,
-                    srcPitch.y(),
-                    extentMd.x() * sizeof(alpaka::GetValueType_t<T_Dest>),
-                    extentMd.y());
-            }
-            else if constexpr(dim >= 3u)
-            {
-                // Both src and dest must be contiguous memory after the 2 dimension
-                bool isContiguous = true;
-
-                /* Skip the fastest dimension.
-                 * We need to check that we do not have padding between dimension 2->3 or higher.
-                 * Padding in column or between rows is no problem because this is supported by 2d memcpy
-                 */
-                for(uint32_t d = dim - 2u; d >= 1u; --d)
+                blockBytes = extentMd[dim - 1u] * elementBytes;
+                blockDims = 1u;
+                for(uint32_t d = dim - 1u; d > 0u; --d)
                 {
-                    isContiguous = isContiguous && (extentMd[d] * destPitch[d] == destPitch[d - 1u])
-                                   && (extentMd[d] * srcPitch[d] == srcPitch[d - 1u]);
-                }
-
-                if(isContiguous)
-                {
-                    /* If the memory is contiguous in the dimensions higher than 2 we can emulate the N-dimensional
-                     * copy with a 2D memcpy by mapping the higher dimensions into y.
-                     * This is more efficient than calling the sycl memcopy function multiple times.
-                     */
-                    alpaka::concepts::Vector<size_t, 2u> auto mappedExtentMd = extentMd.template rshrink<2u>();
-                    // remove x dimension, fuse all other dimensions into the y component
-                    mappedExtentMd.y() = extentMd.eraseBack().product();
-                    using VecIdxType = ALPAKA_TYPEOF(mappedExtentMd);
-
-                    ev = memcopy2D<alpaka::GetValueType_t<T_Dest>>(
-                        sycl_queue,
-                        // 2D is nativ supported therefore we can handle the memcpy with a single call
-                        VecIdxType::fill(1u),
-                        VecIdxType::fill(0u),
-                        VecIdxType::fill(0u),
-                        mappedExtentMd,
-                        destPtr,
-                        destPitch.template rshrink<2u>(),
-                        srcPtr,
-                        srcPitch.template rshrink<2u>());
-                }
-                else
-                {
-                    // remove the 2 fast moving dimensions
-                    auto repetitions = extentMd.template rshrink<dim - 2u>(dim - 3u);
-                    auto srcPitchJump = srcPitch.template rshrink<dim - 2u>(dim - 3u);
-                    auto destPitchJump = destPitch.template rshrink<dim - 2u>(dim - 3u);
-
-                    ev = memcopy2D<alpaka::GetValueType_t<T_Dest>>(
-                        sycl_queue,
-                        repetitions,
-                        destPitchJump,
-                        srcPitchJump,
-                        extentMd,
-                        destPtr,
-                        destPitch,
-                        srcPtr,
-                        srcPitch);
+                    // Both views must agree that the next slower dimension is packed.
+                    bool const packed = extentMd[d] * destPitch[d] == destPitch[d - 1u]
+                                        && extentMd[d] * srcPitch[d] == srcPitch[d - 1u];
+                    if(!packed)
+                        break;
+                    blockBytes *= extentMd[d - 1u];
+                    ++blockDims;
                 }
             }
 
-            queue.setLastEvent(ev);
-        }
+            // Iterate over the outer dimensions only; the inner block is copied by each memcpy.
+            auto repetitions = extentMd;
+            for(uint32_t d = dim - blockDims; d < dim; ++d)
+                repetitions[d] = 1u;
 
-        /** Memcopy which calls multiple times the 2D memcpy.
-         *
-         * The copy method is repetitions times repeated and the srcPtr and destPtr is advanced each time by the
-         * corresponding pitches in bytes.
-         *
-         *  @param repetitions how often the 2D memcpy should be called
-         *  @param destPitchJump bytes vector with pitches required to jump to the next 2D block to copy for the
-         * destPtr. Dimension must be equal to repetitions.
-         *  @param srcPitchJump bytes vector with pitches required to jump to the next 2D block to copy for the srcPtr.
-         * Dimension must be equal to repetitions.
-         *  @param extentMd Extents to describe how many elements should be copied. Dimension should be equal to the
-         * original buffer/view dimension.
-         *  @param destPitchesOriginal Original pitches of destPtr. Dimension should be equal to the original
-         * buffer/view dimension.
-         *  @param srcPitchesOriginal Original pitches of srcPtr. Dimension should be equal to the original buffer/view
-         * dimension.
-         */
-        template<typename T_ValueType>
-        sycl::event memcopy2D(
-            sycl::queue& sycl_queue,
-            alpaka::concepts::Vector<size_t> auto const& repetitions,
-            alpaka::concepts::Vector<size_t> auto const& destPitchJump,
-            alpaka::concepts::Vector<size_t> auto const& srcPitchJump,
-            alpaka::concepts::Vector<size_t> auto const& extentMd,
-            void* destPtr,
-            alpaka::concepts::Vector<size_t> auto const& destPitchesOriginal,
-            void const* srcPtr,
-            alpaka::concepts::Vector<size_t> auto const& srcPitchesOriginal) const
-        {
-            static_assert(
-                ALPAKA_TYPEOF(repetitions)::dim() == ALPAKA_TYPEOF(destPitchJump)::dim()
-                && ALPAKA_TYPEOF(repetitions)::dim() == ALPAKA_TYPEOF(srcPitchJump)::dim());
-            static_assert(
-                ALPAKA_TYPEOF(extentMd)::dim() == ALPAKA_TYPEOF(destPitchesOriginal)::dim()
-                && ALPAKA_TYPEOF(extentMd)::dim() == ALPAKA_TYPEOF(srcPitchesOriginal)::dim());
-
-            sycl::event ev;
             meta::ndLoopIncIdx(
                 repetitions,
                 [&](auto const& idx)
                 {
-                    if(idx != repetitions - ALPAKA_TYPEOF(repetitions)::fill(1u))
-                    {
-                        // Sycl is allowed to optimize and not create events for each call.
-                        sycl_queue.ext_oneapi_memcpy2d(
-                            reinterpret_cast<uint8_t*>(destPtr) + (idx * destPitchJump).sum(),
-                            destPitchesOriginal.y(),
-                            reinterpret_cast<uint8_t const*>(srcPtr) + (idx * srcPitchJump).sum(),
-                            srcPitchesOriginal.y(),
-                            extentMd.x() * sizeof(T_ValueType),
-                            extentMd.y());
-                    }
-                    else
-                    {
-                        // the last call must create an event
-                        ev = sycl_queue.ext_oneapi_memcpy2d(
-                            reinterpret_cast<uint8_t*>(destPtr) + (idx * destPitchJump).sum(),
-                            destPitchesOriginal.y(),
-                            reinterpret_cast<uint8_t const*>(srcPtr) + (idx * srcPitchJump).sum(),
-                            srcPitchesOriginal.y(),
-                            extentMd.x() * sizeof(T_ValueType),
-                            extentMd.y());
-                    }
+                    ev = sycl_queue.memcpy(
+                        reinterpret_cast<uint8_t*>(destPtr) + (idx * destPitch).sum(),
+                        reinterpret_cast<uint8_t const*>(srcPtr) + (idx * srcPitch).sum(),
+                        blockBytes);
                 });
 
-            return ev;
+            queue.setLastEvent(ev);
         }
     };
 
