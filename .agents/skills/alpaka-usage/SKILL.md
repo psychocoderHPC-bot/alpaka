@@ -574,8 +574,14 @@ works with every algorithm, not just `transform`). Results are written through
 - `onHost::reduce(queue, [exec,] neutralElement, out, binaryOp, inputs...)`
   writes the result into `out[0]`; allocate `out` with one element. The
   neutral element must be the identity of `binaryOp` and match the output
-  value type (for example `0` for sum, `std::numeric_limits<T>::max()` for
-  min, `std::numeric_limits<T>::min()` for max).
+  value type (for example `0` for sum; for min use
+  `std::numeric_limits<T>::max()` for finite inputs or
+  `+std::numeric_limits<T>::infinity()` for floating types when +inf is in the
+  input domain; for max use `std::numeric_limits<T>::lowest()` for finite
+  inputs or `-std::numeric_limits<T>::infinity()` when -inf is in the input
+  domain). Never use `std::numeric_limits<T>::min()` as a maximum-reduction
+  identity for floating point: it is the smallest positive normal value, not
+  the most negative finite value.
 - `onHost::transformReduce(queue, [exec,] neutralElement, out, reduceOp, transformOp, inputs...)`.
   Output value type may differ from input types when `transformOp` widens it
   (for example `pCast<double>` over `concepts::Simd` inputs).
@@ -731,6 +737,9 @@ alpaka_finalize(myApp)
   `concepts::Simd` pack) as `reduceOp`; wrap it in `ScalarFunc{...}` if it must
   be scalar-only, and provide the ADL `alpakaAtomicInvoke` overload for the
   inner functor type.
+- Using `std::numeric_limits<T>::min()` as the identity for a floating-point
+  maximum reduction; use `lowest()` for finite inputs or `-infinity()` when
+  infinities are in the domain.
 - Using `std::multiplies{}` as the reduction functor of `reduce`/
   `transformReduce` without a matching `alpakaAtomicInvoke` overload; it works
   as an element-wise transform functor, not as a reduction functor.

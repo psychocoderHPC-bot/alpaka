@@ -638,7 +638,7 @@ double product = a.product();
 // Direct launch without KernelBundle and compile-time CVec extents.
 queue.enqueue(frameSpec, MyKernel{}, outBuffer, inputBuffer);
 constexpr auto cExtents = fillCVec<uint32_t, 2u, 4u>();
-auto frameSpecCVec = onHost::FrameSpec{Vec{1u}, cExtents, exec};
+auto frameSpecCVec = onHost::FrameSpec{Vec{1u, 1u}, cExtents, exec};
 // in kernel: acc.getExtentsOf(onAcc::origin::block, onAcc::unit::threads) is CVec.
 
 // Explicit pitched/aligned view and non-owning span.
