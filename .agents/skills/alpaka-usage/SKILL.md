@@ -776,6 +776,16 @@ alpaka_finalize(myApp)
   dimensionality); make both data storages match in dimension and extents, or
   use a matching-shape host buffer and extent.
 
+- Compile-safety reminders: qualify every alpaka name at global/namespace
+  scope with `alpaka::` or put `using namespace alpaka;` in that same
+  namespace; keep selectors/devices/queues mutable (`makeDevice`, `makeQueue`,
+  `makeEvent` are non-const); `concepts::SimdPtr` belongs to
+  `alpaka::concepts`, not `onAcc::concepts`; `pCast<T>` applies to vectors/SIMD
+  (use `static_cast` for scalar values); parenthesize macro expressions that
+  contain commas as `ALPAKA_ASSERT_ACC((expr1 && expr2))`; `FrameSpec`
+  `numFrames` and `frameExtents` must have matching dimensions; use only exact
+  identifiers documented in this skill/references rather than inventing aliases.
+
 ## 12. Reference files
 
 - `references/api-recipes.md` beside this file contains complete snippets for
